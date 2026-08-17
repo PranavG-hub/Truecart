@@ -84,14 +84,14 @@ object PlatformConfig {
             packagePatterns = listOf("grofers", "blinkit"),
             canonicalPackage = "com.grofers.customerapp",
             labels = FeeLabels(
-                subtotal    = listOf("item total", "mrp total", "subtotal", "items subtotal"),
-                platformFee = listOf("handling fee", "platform fee"),
-                delivery    = listOf("delivery fee", "delivery charges", "delivery partner fee"),
+                subtotal    = listOf("items total", "item total", "mrp total", "subtotal"),
+                platformFee = listOf("handling charge", "handling fee", "platform fee"),
+                delivery    = listOf("delivery charge", "delivery fee", "delivery charges", "delivery partner fee"),
                 packaging   = listOf("packaging fee", "packing fee"),
-                gst         = listOf("gst", "tax", "taxes"),
+                gst         = listOf("gst"),
                 surge       = listOf("surge", "peak"),
                 smallCart   = listOf("small cart charge", "small cart fee"),
-                grandTotal  = listOf("to pay", "bill total", "total amount", "payable amount", "grand total")
+                grandTotal  = listOf("grand total", "to pay", "bill total", "total amount", "payable amount")
             )
         ),
 
