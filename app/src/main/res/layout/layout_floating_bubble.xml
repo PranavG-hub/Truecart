@@ -26,6 +26,8 @@
         android:text="TrueCart Alert"
         android:textColor="#FFFFFF"
         android:textSize="14sp"
+        android:maxLines="5"
+        android:singleLine="false"
         android:visibility="gone" />
 
 </LinearLayout>

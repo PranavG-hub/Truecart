@@ -24,7 +24,7 @@ class MainActivity : AppCompatActivity() {
         val tvData = findViewById<TextView>(R.id.tv_raw_data)
 
         btnRefresh.setOnClickListener {
-            refreshData(tvData)
+            refreshData(tvData, showToast = true)
         }
 
         btnClear.setOnClickListener {
@@ -56,14 +56,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshData(tv: TextView) {
+    private fun refreshData(tv: TextView, showToast: Boolean = false) {
         lifecycleScope.launch {
             val db = TrueCartDatabase.getDatabase(this@MainActivity)
             val bills = withContext(Dispatchers.IO) {
                 db.observedBillDao().getAllBills()
             }
 
+            val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
             val sb = StringBuilder()
+            sb.append("⏱ Last refreshed: $timestamp | ${bills.size} record(s)\n\n")
             if (bills.isEmpty()) {
                 sb.append("No data in ObservedBill table.")
             } else {
@@ -72,6 +74,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             tv.text = sb.toString()
+            if (showToast) {
+                Toast.makeText(this@MainActivity, "✅ Refreshed! ${bills.size} records found.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }

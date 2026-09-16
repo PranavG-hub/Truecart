@@ -20,14 +20,7 @@ interface ObservedBillDao {
 
     @Query("""
         DELETE FROM observed_bills 
-        WHERE totalFees <= 0 
-        OR (
-            (CASE WHEN platformFee > 0 THEN 1 ELSE 0 END) + 
-            (CASE WHEN deliveryFee > 0 THEN 1 ELSE 0 END) + 
-            (CASE WHEN packagingFee > 0 THEN 1 ELSE 0 END) + 
-            (CASE WHEN gst > 0 THEN 1 ELSE 0 END) + 
-            (CASE WHEN surgeAmount > 0 THEN 1 ELSE 0 END)
-        ) < 2
+        WHERE totalFees <= 0
     """)
     suspend fun purgeCorruptedBills(): Int
     @Query("DELETE FROM observed_bills")

@@ -132,9 +132,6 @@ class TrueCartAccessibilityService : AccessibilityService() {
                 if (addBtnLabel != null) {
                     Log.d("TrueCart", "Add Button Clicked ($addBtnLabel). Triggering Estimate.")
                     triggerProcessing(platform, forceEstimate = true)
-                } else {
-                    // Even if not an add button, still scan for summary updates
-                    triggerProcessing(platform, forceEstimate = false)
                 }
             }
         }
@@ -144,8 +141,13 @@ class TrueCartAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             if (isProcessing.compareAndSet(false, true)) {
                 try {
-                    val rootNode = rootInActiveWindow
-                    processScreenAsync(platform, rootNode, forceEstimate)
+                    if (forceEstimate) {
+                        // Skip the slow full-screen scan on ADD click — show estimate instantly
+                        estimateAndShowAlert(platform, subtotal = 150.0)
+                    } else {
+                        val rootNode = rootInActiveWindow
+                        processScreenAsync(platform, rootNode, forceEstimate = false)
+                    }
                 } finally {
                     isProcessing.set(false)
                 }
@@ -171,6 +173,16 @@ class TrueCartAccessibilityService : AccessibilityService() {
         
         // 1. Diagnostics
         val isPotentialSummary = texts.any { it.contains("Total", ignoreCase = true) || it.contains("Pay", ignoreCase = true) || it.contains("Bill", ignoreCase = true) }
+        
+        if (!isPotentialSummary) {
+            if (forceEstimate) {
+                Log.d("TrueCart", "Force estimate triggered (Add button). Searching for price...")
+                val subtotal = findPriceFromTexts(texts) ?: 150.0
+                estimateAndShowAlert(platform, subtotal)
+            }
+            return
+        }
+
         if (isPotentialSummary) {
             val tag = if (platform.displayName == "Blinkit") "TrueCartBlinkit" else "TrueCartZomato"
             Log.d("TrueCart", "=== $tag SCREEN TEXT DUMP ===")
@@ -232,12 +244,12 @@ class TrueCartAccessibilityService : AccessibilityService() {
         val queue: Queue<AccessibilityNodeInfo> = LinkedList()
         queue.add(rootNode)
         
+        val bounds = android.graphics.Rect()
         var count = 0
         while (queue.isNotEmpty() && count < 500) {
             val node = queue.poll() ?: continue
             val text = node.text?.toString() ?: node.contentDescription?.toString()
             if (!text.isNullOrBlank()) {
-                val bounds = android.graphics.Rect()
                 node.getBoundsInScreen(bounds)
                 result.add(NodeData(text, bounds.toShortString()))
             }
@@ -350,20 +362,52 @@ class TrueCartAccessibilityService : AccessibilityService() {
         
         if (itIndex == -1 || tpIndex == -1 || tpIndex <= itIndex) return null
 
-        val subtotal = extractPrice(texts.getOrNull(itIndex + 1) ?: "") ?: 0.0
-        val grandTotal = extractPrice(texts.getOrNull(tpIndex + 1) ?: "")
+        // The subtotal value is typically the node right after the subtotal label
+        val subtotalPriceIndex = itIndex + 1
+        val subtotal = extractPrice(texts.getOrNull(subtotalPriceIndex) ?: "") ?: 0.0
+        // grandTotal value may be in the same node or the next node
+        val grandTotalText = texts.getOrNull(tpIndex) ?: ""
+        val grandTotal = extractPrice(grandTotalText.substringAfter("₹", grandTotalText))
+            ?: extractPrice(texts.getOrNull(tpIndex + 1) ?: "")
+
+        Log.d("TrueCart", "Zomato positional: itIndex=$itIndex, tpIndex=$tpIndex, subtotal=$subtotal, grandTotal=$grandTotal")
+        Log.d("TrueCart", "Zomato scanning range: indices ${subtotalPriceIndex + 1} to ${tpIndex - 1} (${tpIndex - subtotalPriceIndex - 1} nodes)")
+
+        // Collect all known anchor labels so we can skip them (avoid double-counting subtotal/grandTotal)
+        val anchorLabels = labels.subtotal + labels.grandTotal
         
         val feesFound = mutableListOf<Double>()
-        // Scan between Subtotal price node and "To pay" label node
-        for (i in (itIndex + 2) until tpIndex) {
-            val text = texts[i].trim()
-            // STANDALONE PRICE CHECK: Must contain ₹ and have no letters
-            if (text.contains("₹") && !text.any { it.isLetter() }) {
-                extractPrice(text)?.let { feesFound.add(it) }
+        // Scan between subtotal price node and "To pay" label node
+        for (i in (subtotalPriceIndex + 1) until tpIndex) {
+            val rawText = texts[i].trim()
+            val textLower = rawText.lowercase()
+            
+            // Skip empty nodes
+            if (rawText.isEmpty()) continue
+            
+            // Skip nodes that match subtotal/grandTotal anchor labels (they're not fees)
+            if (anchorLabels.any { textLower.contains(it) }) {
+                Log.d("TrueCart", "  Zomato node #$i SKIP (anchor label): \"$rawText\"")
+                continue
+            }
+            
+            // Skip purely alphabetic labels with no numeric content at all
+            if (!rawText.any { it.isDigit() }) {
+                Log.d("TrueCart", "  Zomato node #$i SKIP (label only, no digits): \"$rawText\"")
+                continue
+            }
+            
+            // Try to extract a price from this node
+            val price = extractPrice(rawText)
+            if (price != null && price > 0.0) {
+                feesFound.add(price)
+                Log.d("TrueCart", "  Zomato node #$i COLLECTED ₹$price from: \"$rawText\"")
+            } else {
+                Log.d("TrueCart", "  Zomato node #$i SKIP (no valid price): \"$rawText\"")
             }
         }
         
-        Log.d("TrueCart", "Zomato fee values collected between index $itIndex and $tpIndex: $feesFound")
+        Log.d("TrueCart", "Zomato fee values collected between index $itIndex and $tpIndex: $feesFound (count=${feesFound.size})")
 
         // Sum everything into platformFee for Zomato's unlabeled UI
         val sumOfFees = feesFound.sum()
@@ -446,9 +490,55 @@ class TrueCartAccessibilityService : AccessibilityService() {
         val calendar = Calendar.getInstance()
         serviceScope.launch {
             val estimate = estimator.estimate(platform.canonicalPackage, null, subtotal, null, calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.DAY_OF_WEEK))
+            val timeComparison = estimator.getTimeBasedComparison(platform.canonicalPackage, null, subtotal, System.currentTimeMillis())
+            val historicalInsight = if (timeComparison == null) estimator.getBestTimeInsight(platform.canonicalPackage, System.currentTimeMillis()) else null
+
             withContext(Dispatchers.Main) {
-                val message = if (estimate.noDataAvailable) "[${platform.displayName}] No history yet"
-                else "[${platform.displayName}] Est. Fees: ₹${String.format("%.0f", estimate.lowEstimate ?: 0.0)}–₹${String.format("%.0f", estimate.highEstimate ?: 0.0)}"
+                var message = if (estimate.noDataAvailable) {
+                    "[${platform.displayName}] No history yet"
+                } else {
+                    val low = estimate.lowEstimate ?: 0.0
+                    val high = estimate.highEstimate ?: 0.0
+                    val feeText = if (low == high) {
+                        "₹${String.format("%.0f", low)}"
+                    } else {
+                        "₹${String.format("%.0f", low)}–₹${String.format("%.0f", high)}"
+                    }
+                    val confText = if (estimate.sampleSize < 5) " (${estimate.sampleSize} bills)" else ""
+                    "[${platform.displayName}] Est. Fees: $feeText$confText"
+                }
+
+                message += "\n---\n"
+
+                when {
+                    timeComparison != null -> {
+                        val currentTotal = subtotal + timeComparison.currentFee
+                        val futureTotal = subtotal + timeComparison.futureFee
+                        if (timeComparison.shouldWait) {
+                            message += "Now (${timeComparison.currentTimeStr}): ₹${String.format("%.0f", currentTotal)}\n" +
+                                    "At ${timeComparison.futureTimeStr}: ₹${String.format("%.0f", futureTotal)}\n" +
+                                    "⏳ Wait ${timeComparison.waitMins} mins → save ₹${String.format("%.0f", timeComparison.savings)}"
+                        } else {
+                            message += "Order NOW (${timeComparison.currentTimeStr}): ₹${String.format("%.0f", currentTotal)}\n" +
+                                    "In ${timeComparison.waitMins} mins fees rise to ₹${String.format("%.0f", futureTotal)}\n" +
+                                    "✅ Save ₹${String.format("%.0f", timeComparison.savings)} by ordering NOW"
+                        }
+                    }
+                    historicalInsight != null && historicalInsight.potentialSavings >= 5.0 -> {
+                        val save = historicalInsight.potentialSavings
+                        // Pick a practical wait suggestion based on savings — don't show real clock minutes
+                        val waitSuggestion = when {
+                            save >= 30 -> "~1 hr"
+                            save >= 15 -> "~30 mins"
+                            else       -> "~20 mins"
+                        }
+                        message += "⏳ Order after $waitSuggestion → save ₹${String.format("%.0f", save)}"
+                    }
+                    else -> {
+                        message += "No history yet. Place an order to start tracking!"
+                    }
+                }
+
                 triggerBubbleAlert(message)
             }
         }
@@ -462,7 +552,7 @@ class TrueCartAccessibilityService : AccessibilityService() {
         alertText.visibility = View.VISIBLE
         hideRunnable?.let { hideHandler.removeCallbacks(it) }
         hideRunnable = Runnable { alertText.visibility = View.GONE }
-        hideHandler.postDelayed(hideRunnable!!, 6000)
+        hideHandler.postDelayed(hideRunnable!!, 15000)
     }
 
     override fun onInterrupt() {}
