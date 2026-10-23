@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [ObservedBill::class], version = 2, exportSchema = false)
+@Database(entities = [ObservedBill::class], version = 4, exportSchema = false)
 abstract class TrueCartDatabase : RoomDatabase() {
     abstract fun observedBillDao(): ObservedBillDao
 
@@ -20,7 +20,7 @@ abstract class TrueCartDatabase : RoomDatabase() {
                     TrueCartDatabase::class.java,
                     "truecart_database"
                 )
-                .fallbackToDestructiveMigration()
+                .fallbackToDestructiveMigration(true)
                 .build()
                 INSTANCE = instance
                 instance

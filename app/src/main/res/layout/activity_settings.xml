@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Privacy &amp; Crowdsourcing"
+        android:textSize="22sp"
+        android:textStyle="bold"
+        android:layout_marginBottom="16dp" />
+
+    <androidx.appcompat.widget.SwitchCompat
+        android:id="@+id/switch_community_sharing"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Contribute verified bills to community"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:padding="8dp" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:textColor="#666666"
+        android:textSize="13sp"
+        android:lineSpacingExtra="4dp"
+        android:text="When enabled, fee totals (delivery, platform fee, GST, and weather surge) are anonymously shared with the TrueCart community.\n\n🛡️ What is never shared:\n• No personal info, phone numbers, or accounts\n• No restaurant names, addresses, or ordered items\n• No exact GPS coordinates (only ~5 km geohash)\n• No raw screen text" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#E0E0E0"
+        android:layout_marginTop="24dp"
+        android:layout_marginBottom="24dp" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Your Community Data"
+        android:textSize="16sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tv_auth_uid"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:textColor="#888888"
+        android:textSize="12sp"
+        android:text="Anonymous UID: Loading..." />
+
+    <Button
+        android:id="@+id/btn_delete_community_data"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:text="Delete My Data From Cloud"
+        android:backgroundTint="#D32F2F"
+        android:textColor="#FFFFFF" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:textColor="#888888"
+        android:textSize="11sp"
+        android:text="Removes all bills uploaded with your anonymous UID from the community database." />
+
+</LinearLayout>

@@ -1,8 +1,12 @@
 package com.example.truecart
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
 import android.graphics.PixelFormat
+import android.location.Location
+import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -15,9 +19,17 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.example.truecart.data.ObservedBill
 import com.example.truecart.data.TrueCartDatabase
+import com.example.truecart.logic.CommunityFeeEstimator
 import com.example.truecart.logic.FeeEstimator
+import com.example.truecart.logic.Geohash
+import com.example.truecart.logic.RainSurgeCategory
+import com.example.truecart.logic.WeatherData
+import com.example.truecart.logic.WeatherService
+import com.example.truecart.sync.BillUploadWorker
+import com.example.truecart.sync.FirebaseRepository
 import kotlinx.coroutines.*
 import java.util.Calendar
 import java.util.LinkedList
@@ -34,13 +46,23 @@ class TrueCartAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private lateinit var database: TrueCartDatabase
     private lateinit var estimator: FeeEstimator
+    private lateinit var firebaseRepo: FirebaseRepository
+    private lateinit var communityEstimator: CommunityFeeEstimator
+    private val weatherService = WeatherService()
 
     private var initialX = 0
     private var initialY = 0
     private var initialTouchX = 0f
     private var initialTouchY = 0f
 
-    private val isProcessing = AtomicBoolean(false)
+    private var scanJob: Job? = null
+    @Volatile private var lastSavedSignature: String = ""
+    @Volatile private var lastSavedTime: Long = 0L
+
+    /** Cached device location — refreshed lazily when needed */
+    @Volatile private var lastKnownLocation: Location? = null
+    /** Cached weather — refreshed by WeatherService's own 30-min cache */
+    @Volatile private var currentWeather: WeatherData? = null
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onServiceConnected() {
@@ -49,11 +71,17 @@ class TrueCartAccessibilityService : AccessibilityService() {
         try {
             database = TrueCartDatabase.getDatabase(this)
             estimator = FeeEstimator(database.observedBillDao())
+            firebaseRepo = FirebaseRepository()
+            serviceScope.launch { firebaseRepo.ensureAnonymousAuth() }
+            communityEstimator = CommunityFeeEstimator(this, firebaseRepo, estimator, database.observedBillDao())
 
             serviceScope.launch {
                 val purgedCount = database.observedBillDao().purgeCorruptedBills()
                 Log.d("TrueCart", "Database Purge: Removed $purgedCount corrupted rows.")
             }
+
+            // Start background weather polling — refreshes every 30 mins via WeatherService cache
+            serviceScope.launch { refreshWeatherLoop() }
 
             windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
             floatingView = LayoutInflater.from(this).inflate(R.layout.layout_floating_bubble, null)
@@ -95,6 +123,14 @@ class TrueCartAccessibilityService : AccessibilityService() {
                         } catch (e: Exception) {}
                         true
                     }
+                    MotionEvent.ACTION_UP -> {
+                        val dx = kotlin.math.abs(event.rawX - initialTouchX)
+                        val dy = kotlin.math.abs(event.rawY - initialTouchY)
+                        if (dx < 12 && dy < 12) {
+                            onBubbleClicked()
+                        }
+                        true
+                    }
                     else -> false
                 }
             }
@@ -105,12 +141,69 @@ class TrueCartAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun onBubbleClicked() {
+        val rootNode = rootInActiveWindow ?: return
+        val packageName = rootNode.packageName?.toString() ?: ""
+        val platform = PlatformConfig.detect(packageName)
+        if (platform != null) {
+            Log.d("TrueCart", "Bubble tapped in ${platform.displayName} — triggering instant scan.")
+            scheduleScan(platform, delayMs = 0L, forceEstimate = true)
+        } else {
+            showAlert("TrueCart is active!\nOpen Zomato, Swiggy, Zepto or Blinkit to view fee insights.")
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Weather loop
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private suspend fun refreshWeatherLoop() {
+        while (true) {
+            try {
+                val loc = getDeviceLocation()
+                if (loc != null) {
+                    lastKnownLocation = loc
+                    val weather = weatherService.getWeather(loc.latitude, loc.longitude)
+                    currentWeather = weather
+                    Log.d("TrueCart", "Weather updated: ${weather?.description} in ${weather?.cityName}, raining=${weather?.isRaining}")
+                } else {
+                    Log.d("TrueCart", "Location unavailable — skipping weather refresh")
+                }
+            } catch (e: Exception) {
+                Log.e("TrueCart", "Weather refresh error", e)
+            }
+            // Wait 30 minutes before next refresh
+            delay(30 * 60 * 1000L)
+        }
+    }
+
+    /** Gets the last known coarse location from network provider. No GPS spin-up needed. */
+    private fun getDeviceLocation(): Location? {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED) {
+            Log.w("TrueCart", "Location permission not granted — cannot fetch weather")
+            return null
+        }
+        return try {
+            val lm = getSystemService(LOCATION_SERVICE) as LocationManager
+            // Prefer last known network location (no GPS drain)
+            lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
+        } catch (e: Exception) {
+            Log.e("TrueCart", "Location fetch failed", e)
+            null
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Accessibility events
+    // ─────────────────────────────────────────────────────────────────────────
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
         val packageName = event.packageName?.toString() ?: ""
         
-        // Fix 1: Reject unrecognized packages explicitly
         val platform = PlatformConfig.detect(packageName)
         if (platform == null) {
             if (packageName.isNotEmpty() && !packageName.contains("truecart") && !packageName.contains("android")) {
@@ -119,46 +212,46 @@ class TrueCartAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (isProcessing.get()) return
-
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                Log.d("TrueCart", "Window State Changed: $packageName. Scanning for summary.")
-                triggerProcessing(platform, forceEstimate = false)
+                Log.d("TrueCart", "Window State Changed: $packageName. Scheduling scan.")
+                scheduleScan(platform, delayMs = 350L, forceEstimate = false)
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                // Content updated (e.g. cart items rendered, bill summary scrolled into view)
+                scheduleScan(platform, delayMs = 300L, forceEstimate = false)
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 val source = event.source
                 val addBtnLabel = getLabelIfAddButton(source)
                 if (addBtnLabel != null) {
-                    Log.d("TrueCart", "Add Button Clicked ($addBtnLabel). Triggering Estimate.")
-                    triggerProcessing(platform, forceEstimate = true)
+                    Log.d("TrueCart", "Add Button Clicked ($addBtnLabel). Scheduling Estimate.")
+                    scheduleScan(platform, delayMs = 200L, forceEstimate = true)
                 }
             }
         }
     }
 
-    private fun triggerProcessing(platform: PlatformInfo, forceEstimate: Boolean) {
-        serviceScope.launch {
-            if (isProcessing.compareAndSet(false, true)) {
-                try {
-                    if (forceEstimate) {
-                        // Skip the slow full-screen scan on ADD click — show estimate instantly
-                        estimateAndShowAlert(platform, subtotal = 150.0)
-                    } else {
-                        val rootNode = rootInActiveWindow
-                        processScreenAsync(platform, rootNode, forceEstimate = false)
-                    }
-                } finally {
-                    isProcessing.set(false)
-                }
+    private fun scheduleScan(platform: PlatformInfo, delayMs: Long, forceEstimate: Boolean) {
+        scanJob?.cancel()
+        scanJob = serviceScope.launch {
+            if (delayMs > 0) delay(delayMs)
+            try {
+                val rootNode = rootInActiveWindow ?: return@launch
+                processScreenAsync(platform, rootNode, forceEstimate = forceEstimate)
+            } catch (e: Exception) {
+                Log.e("TrueCart", "Error during scheduled scan", e)
             }
         }
     }
 
     private fun getLabelIfAddButton(node: AccessibilityNodeInfo?): String? {
         if (node == null) return null
-        val text = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").uppercase()
-        if (text == "ADD" || text == "+" || text.contains("ADD ITEM") || text == "") return text
+        val text = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim().uppercase()
+        if (text.isNotEmpty() && (text == "ADD" || text == "+" || text == "ADD +" || text == "ADD ITEM" || text == "ADD TO CART" || text.startsWith("ADD "))) {
+            return text
+        }
         
         for (i in 0 until node.childCount) {
             val childLabel = getLabelIfAddButton(node.getChild(i))
@@ -167,18 +260,33 @@ class TrueCartAccessibilityService : AccessibilityService() {
         return null
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // Screen processing
+    // ─────────────────────────────────────────────────────────────────────────
+
     private suspend fun processScreenAsync(platform: PlatformInfo, rootNode: AccessibilityNodeInfo?, forceEstimate: Boolean) {
         val nodes = getAllNodesFromScreen(rootNode)
         val texts = nodes.map { it.text }
         
-        // 1. Diagnostics
-        val isPotentialSummary = texts.any { it.contains("Total", ignoreCase = true) || it.contains("Pay", ignoreCase = true) || it.contains("Bill", ignoreCase = true) }
+        val isPotentialSummary = texts.any {
+            it.contains("Total", ignoreCase = true) ||
+            it.contains("Pay", ignoreCase = true) ||
+            it.contains("Bill", ignoreCase = true) ||
+            it.contains("Charges", ignoreCase = true) ||
+            it.contains("Delivery", ignoreCase = true)
+        }
         
         if (!isPotentialSummary) {
             if (forceEstimate) {
-                Log.d("TrueCart", "Force estimate triggered (Add button). Searching for price...")
-                val subtotal = findPriceFromTexts(texts) ?: 150.0
-                estimateAndShowAlert(platform, subtotal)
+                Log.d("TrueCart", "Force estimate — no summary screen. Using raw price from screen.")
+                // Read the REAL subtotal from the screen, not a hardcoded value
+                val subtotal = findPriceFromTexts(texts)
+                if (subtotal != null) {
+                    Log.d("TrueCart", "Real subtotal found from screen: ₹$subtotal")
+                    estimateAndShowAlert(platform, subtotal)
+                } else {
+                    Log.d("TrueCart", "Could not find any price on screen — skipping estimate")
+                }
             }
             return
         }
@@ -190,10 +298,12 @@ class TrueCartAccessibilityService : AccessibilityService() {
             Log.d("TrueCart", "=================================")
         }
 
-        // 2. Authoritative detection
         val billData = extractBillDataFromTexts(texts, platform.labels, platform.displayName)
         val isSummary = billData?.grandTotal != null
         Log.d("TrueCart", "isBillSummaryScreen check: result=$isSummary, grandTotal=${billData?.grandTotal}")
+
+        val weather = currentWeather
+        val isRainy = weather?.isRaining ?: false
 
         if (isSummary && billData != null) {
             Log.d("TrueCart", "SUMMARY DETECTED. Full Text Dump for Parser Debug:")
@@ -201,17 +311,45 @@ class TrueCartAccessibilityService : AccessibilityService() {
             Log.d("TrueCart", "Parsed BillData: subtotal=${billData.subtotal}, grandTotal=${billData.grandTotal}, feeItemCount=${billData.feeItemCount}, platformFee=${billData.platformFee}, delivery=${billData.deliveryFee}")
 
             val hiddenFees = billData.getTotalFees()
-            showAlert("[${platform.displayName}] Hidden Fees: ₹${String.format("%.0f", hiddenFees)}\n" +
-                      "P:₹${billData.platformFee} | D:₹${billData.deliveryFee} | G:₹${billData.gst}")
+
+            // Build a human-readable fee breakdown line.
+            // For Zomato positional parser all fee components are summed into platformFee
+            // (deliveryFee and gst stay 0.0). Show a concise "Cart → Total" line in that case.
+            // For other platforms (Swiggy, Blinkit) each category is individually parsed.
+            val feeBreakdown: String = if (billData.deliveryFee == 0.0 &&
+                                           billData.gst == 0.0 &&
+                                           billData.packagingFee == 0.0) {
+                // Positional path — all fees are already reflected in hiddenFees = grandTotal - subtotal
+                val gt = billData.grandTotal
+                if (gt != null)
+                    "Cart ₹${String.format("%.0f", billData.subtotal)} → Total ₹${String.format("%.0f", gt)}"
+                else
+                    "Fees: ₹${String.format("%.0f", billData.platformFee)} on ₹${String.format("%.0f", billData.subtotal)} order"
+            } else {
+                // Generic path — show individual categories (skip zero-value ones)
+                buildString {
+                    if (billData.platformFee  > 0) append("P:₹${String.format("%.0f", billData.platformFee)} ")
+                    if (billData.deliveryFee  > 0) append("D:₹${String.format("%.0f", billData.deliveryFee)} ")
+                    if (billData.packagingFee > 0) append("Pkg:₹${String.format("%.0f", billData.packagingFee)} ")
+                    if (billData.gst          > 0) append("GST:₹${String.format("%.0f", billData.gst)} ")
+                    if (billData.surge        > 0) append("Surge:₹${String.format("%.0f", billData.surge)} ")
+                    if (billData.smallCartFee > 0) append("SmCart:₹${String.format("%.0f", billData.smallCartFee)} ")
+                }.trimEnd()
+            }
+
+            var alertMsg = "[${platform.displayName}] Fees: ₹${String.format("%.0f", hiddenFees)}\n$feeBreakdown"
+            if (isRainy && weather != null) {
+                alertMsg += "\n${getRainLine(weather, platform.canonicalPackage)}"
+            }
+            showAlert(alertMsg)
             
-            // Strict Validation before insert
-            if (hiddenFees > 0 && billData.feeItemCount >= 2) {
-                Log.d("TrueCart", "PASSED VALIDATION, inserting bill to history.")
-                saveBillToHistory(platform.canonicalPackage, billData)
+            if (hiddenFees > 0 && (billData.feeItemCount >= 1 || billData.grandTotal != null)) {
+                Log.d("TrueCart", "PASSED VALIDATION, inserting bill to history. isRainy=$isRainy")
+                saveBillToHistory(platform.canonicalPackage, billData, isRainy)
             } else {
                 val reason = when {
                     hiddenFees <= 0 -> "Fees calculated as $hiddenFees (must be > 0)"
-                    billData.feeItemCount < 2 -> "Only ${billData.feeItemCount} fee items found (need at least 2)"
+                    billData.feeItemCount < 1 -> "No fee items found"
                     else -> "Unknown rejection"
                 }
                 Log.d("TrueCart", "REJECTED INSERT: $reason")
@@ -220,22 +358,64 @@ class TrueCartAccessibilityService : AccessibilityService() {
         else if (billData != null && billData.isComplete()) {
             val hiddenFees = billData.getTotalFees()
             Log.d("TrueCart", "Partial fees visible: ₹$hiddenFees. Parsed items: ${billData.feeItemCount}")
-            showAlert("[${platform.displayName}] Fees: ₹${String.format("%.0f", hiddenFees)}\n" +
-                      "P:₹${billData.platformFee} | D:₹${billData.deliveryFee}")
+
+            var alertMsg = "[${platform.displayName}] Fees: ₹${String.format("%.0f", hiddenFees)}\n" +
+                           "P:₹${billData.platformFee} | D:₹${billData.deliveryFee}"
+            if (isRainy && weather != null) {
+                alertMsg += "\n${getRainLine(weather, platform.canonicalPackage)}"
+            }
+            showAlert(alertMsg)
             
             if (hiddenFees > 0 && billData.feeItemCount >= 2) {
-                Log.d("TrueCart", "PASSED VALIDATION (Partial), inserting bill to history.")
-                saveBillToHistory(platform.canonicalPackage, billData)
+                Log.d("TrueCart", "PASSED VALIDATION (Partial), inserting bill to history. isRainy=$isRainy")
+                saveBillToHistory(platform.canonicalPackage, billData, isRainy)
             } else {
                 Log.d("TrueCart", "REJECTED INSERT (Partial): items=${billData.feeItemCount}, fees=$hiddenFees")
             }
         }
         else if (forceEstimate) {
-            Log.d("TrueCart", "Force estimate triggered (Add button). Searching for price...")
-            val subtotal = billData?.subtotal ?: findPriceFromTexts(texts) ?: 150.0
-            estimateAndShowAlert(platform, subtotal)
+            // Estimate mode — read the real subtotal from screen text
+            val subtotal = billData?.subtotal?.takeIf { it > 0 }
+                ?: findPriceFromTexts(texts)
+            
+            if (subtotal != null) {
+                Log.d("TrueCart", "Force estimate with real screen subtotal: ₹$subtotal, isRainy=$isRainy")
+                estimateAndShowAlert(platform, subtotal)
+            } else {
+                Log.d("TrueCart", "Force estimate: could not find any price on screen — skipping")
+            }
         }
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Rain helpers
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Builds a rain line for the bubble:
+     * - If we have historical rain data → shows predicted surge from past bills
+     * - Otherwise → shows live weather note based on intensity alone
+     */
+    private suspend fun getRainLine(weather: WeatherData, platform: String): String {
+        val surge = estimator.getRainSurgeEstimate(platform)
+        return if (surge != null) {
+            // We have real historical comparison
+            "${surge.label}: +₹${String.format("%.0f", surge.surgeDelta)} vs clear day " +
+            "(${surge.rainyBillCount} rainy vs ${surge.clearBillCount} clear bills)"
+        } else {
+            // No comparison data yet — just warn about current rain
+            when (weather.surgeCategory) {
+                RainSurgeCategory.LIGHT    -> "🌦️ Light rain detected — expect slight delivery surge"
+                RainSurgeCategory.MODERATE -> "🌧️ Moderate rain — delivery surge likely"
+                RainSurgeCategory.HEAVY    -> "⛈️ Heavy rain/storm — high surge fees expected!"
+                RainSurgeCategory.NONE     -> ""
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Screen scraping helpers
+    // ─────────────────────────────────────────────────────────────────────────
 
     private fun getAllNodesFromScreen(rootNode: AccessibilityNodeInfo?): List<NodeData> {
         val result = mutableListOf<NodeData>()
@@ -246,7 +426,7 @@ class TrueCartAccessibilityService : AccessibilityService() {
         
         val bounds = android.graphics.Rect()
         var count = 0
-        while (queue.isNotEmpty() && count < 500) {
+        while (queue.isNotEmpty() && count < 1000) {
             val node = queue.poll() ?: continue
             val text = node.text?.toString() ?: node.contentDescription?.toString()
             if (!text.isNullOrBlank()) {
@@ -283,7 +463,6 @@ class TrueCartAccessibilityService : AccessibilityService() {
             val rawText = texts[i]
             val text = rawText.lowercase().trim()
             
-            // Strategy 1: Combined format (Label + Amount in one node)
             val match = combinedRegex.find(rawText)
             if (match != null) {
                 val labelPart = match.groups[1]?.value?.lowercase()?.trim() ?: ""
@@ -319,8 +498,7 @@ class TrueCartAccessibilityService : AccessibilityService() {
                     }
                 }
             } else {
-                // Strategy 2: Separate nodes
-                val price = if (i + 1 < texts.size) extractPrice(texts[i+1]) else null
+                val price = if (i + 1 < texts.size) extractPrice(texts[i+1]) ?: if (i + 2 < texts.size) extractPrice(texts[i+2]) else null else null
                 if (price != null) {
                     when {
                         isLabelMatch(text, labels.subtotal) && !foundLabels.contains("subtotal") -> {
@@ -358,101 +536,181 @@ class TrueCartAccessibilityService : AccessibilityService() {
 
     private fun extractZomatoPositional(texts: List<String>, labels: FeeLabels): BillData? {
         val itIndex = texts.indexOfFirst { s -> labels.subtotal.any { s.lowercase().contains(it) } }
+
+        // "Grand Total" = pre-discount total → use as fee collection boundary
+        // "To pay"      = post-coupon amount (labels.grandTotal) → only used as fallback
+        val gtIndex = texts.indexOfFirst { it.lowercase().contains("grand total") }
         val tpIndex = texts.indexOfFirst { s -> labels.grandTotal.any { s.lowercase().contains(it) } }
-        
-        if (itIndex == -1 || tpIndex == -1 || tpIndex <= itIndex) return null
 
-        // The subtotal value is typically the node right after the subtotal label
-        val subtotalPriceIndex = itIndex + 1
-        val subtotal = extractPrice(texts.getOrNull(subtotalPriceIndex) ?: "") ?: 0.0
-        // grandTotal value may be in the same node or the next node
-        val grandTotalText = texts.getOrNull(tpIndex) ?: ""
-        val grandTotal = extractPrice(grandTotalText.substringAfter("₹", grandTotalText))
-            ?: extractPrice(texts.getOrNull(tpIndex + 1) ?: "")
+        if (itIndex == -1) return null
 
-        Log.d("TrueCart", "Zomato positional: itIndex=$itIndex, tpIndex=$tpIndex, subtotal=$subtotal, grandTotal=$grandTotal")
-        Log.d("TrueCart", "Zomato scanning range: indices ${subtotalPriceIndex + 1} to ${tpIndex - 1} (${tpIndex - subtotalPriceIndex - 1} nodes)")
+        val feeEndIndex = when {
+            gtIndex != -1 && gtIndex > itIndex -> gtIndex
+            tpIndex != -1 && tpIndex > itIndex -> tpIndex
+            else -> return null
+        }
 
-        // Collect all known anchor labels so we can skip them (avoid double-counting subtotal/grandTotal)
-        val anchorLabels = labels.subtotal + labels.grandTotal
-        
-        val feesFound = mutableListOf<Double>()
-        // Scan between subtotal price node and "To pay" label node
-        for (i in (subtotalPriceIndex + 1) until tpIndex) {
-            val rawText = texts[i].trim()
-            val textLower = rawText.lowercase()
-            
-            // Skip empty nodes
-            if (rawText.isEmpty()) continue
-            
-            // Skip nodes that match subtotal/grandTotal anchor labels (they're not fees)
-            if (anchorLabels.any { textLower.contains(it) }) {
-                Log.d("TrueCart", "  Zomato node #$i SKIP (anchor label): \"$rawText\"")
-                continue
-            }
-            
-            // Skip purely alphabetic labels with no numeric content at all
-            if (!rawText.any { it.isDigit() }) {
-                Log.d("TrueCart", "  Zomato node #$i SKIP (label only, no digits): \"$rawText\"")
-                continue
-            }
-            
-            // Try to extract a price from this node
-            val price = extractPrice(rawText)
-            if (price != null && price > 0.0) {
-                feesFound.add(price)
-                Log.d("TrueCart", "  Zomato node #$i COLLECTED ₹$price from: \"$rawText\"")
+        var subtotal = extractPrice(texts[itIndex]) ?: 0.0
+        var subtotalPriceIndex = itIndex
+        if (subtotal <= 0.0) {
+            val p1 = extractPrice(texts.getOrNull(itIndex + 1) ?: "")
+            if (p1 != null && p1 > 0.0) {
+                subtotal = p1
+                subtotalPriceIndex = itIndex + 1
             } else {
-                Log.d("TrueCart", "  Zomato node #$i SKIP (no valid price): \"$rawText\"")
+                val p2 = extractPrice(texts.getOrNull(itIndex + 2) ?: "")
+                if (p2 != null && p2 > 0.0) {
+                    subtotal = p2
+                    subtotalPriceIndex = itIndex + 2
+                }
             }
         }
-        
-        Log.d("TrueCart", "Zomato fee values collected between index $itIndex and $tpIndex: $feesFound (count=${feesFound.size})")
 
-        // Sum everything into platformFee for Zomato's unlabeled UI
+        if (subtotal <= 0.0) {
+            Log.d("TrueCart", "Zomato positional: subtotal=0 at index $subtotalPriceIndex, aborting")
+            return null
+        }
+
+        // Grand Total = pre-discount total (from "Grand Total" line, or "To pay" as fallback)
+        val grandTotal: Double? = if (gtIndex != -1) {
+            val inNode = extractPrice(texts.getOrNull(gtIndex) ?: "")
+            inNode ?: extractPrice(texts.getOrNull(gtIndex + 1) ?: "") ?: extractPrice(texts.getOrNull(gtIndex + 2) ?: "")
+        } else {
+            val inNode = extractPrice(texts.getOrNull(tpIndex) ?: "")
+            inNode ?: extractPrice(texts.getOrNull(tpIndex + 1) ?: "") ?: extractPrice(texts.getOrNull(tpIndex + 2) ?: "")
+        }
+
+        Log.d("TrueCart", "Zomato positional: itIndex=$itIndex gtIndex=$gtIndex tpIndex=$tpIndex " +
+              "feeEnd=$feeEndIndex subtotal=$subtotal grandTotal=$grandTotal")
+        Log.d("TrueCart", "Zomato scanning range: nodes ${subtotalPriceIndex + 1} to ${feeEndIndex - 1}")
+
+        // Keywords whose nodes — and their prices — should be skipped entirely
+        val skipKeywords = labels.subtotal + labels.grandTotal +
+            listOf("grand total", "coupon", "discount", "promo", "offer", "cashback",
+                   "you saved", "savings", "free delivery", "gold benefit")
+
+        val feesFound = mutableListOf<Double>()
+        // Track whether the last meaningful node was a label (text) or a price.
+        // This lets us detect the strikethrough pattern: label → struck price → effective price.
+        var lastWasLabel = true
+
+        for (i in (subtotalPriceIndex + 1) until feeEndIndex) {
+            val rawText = texts[i].trim()
+            val textLower = rawText.lowercase()
+
+            if (rawText.isEmpty()) continue
+
+            // Skip nodes containing known non-fee keywords
+            if (skipKeywords.any { textLower.contains(it) }) {
+                Log.d("TrueCart", "  Zomato #$i SKIP (keyword): \"$rawText\"")
+                lastWasLabel = true
+                continue
+            }
+
+            // Skip discount/coupon value lines (e.g. "- ₹75", "-75")
+            if (rawText.trimStart().startsWith("-")) {
+                Log.d("TrueCart", "  Zomato #$i SKIP (negative/coupon): \"$rawText\"")
+                continue
+            }
+
+            val hasDigit = rawText.any { it.isDigit() }
+            if (!hasDigit) {
+                // Pure label text — marks that the NEXT price node is a new fee
+                Log.d("TrueCart", "  Zomato #$i SKIP (label, no digits): \"$rawText\"")
+                lastWasLabel = true
+                continue
+            }
+
+            // Extract numeric price from the node
+            val price = extractPrice(rawText) ?: run {
+                Log.d("TrueCart", "  Zomato #$i SKIP (no parseable price): \"$rawText\"")
+                lastWasLabel = false
+                continue
+            }
+
+            // Sanity cap: a single Zomato fee component (delivery, platform, GST, packaging) is
+            // never ≥ ₹500. Anything above is the Grand Total or subtotal leaking in.
+            if (price >= 500.0) {
+                Log.d("TrueCart", "  Zomato #$i SKIP (>= ₹500 sanity cap): \"$rawText\"")
+                lastWasLabel = false
+                continue
+            }
+
+            if (lastWasLabel) {
+                // First price node after a label = effective fee for that fee line
+                feesFound.add(price)
+                Log.d("TrueCart", "  Zomato #$i COLLECTED ₹$price: \"$rawText\"")
+            } else {
+                // Consecutive price node with no label in between = STRIKETHROUGH PATTERN.
+                // Zomato shows: [struck ₹44] [effective ₹0] for Gold-discounted delivery.
+                // The SECOND (effective) price replaces the FIRST (struck-through) price.
+                if (feesFound.isNotEmpty()) {
+                    val prev = feesFound.last()
+                    feesFound[feesFound.lastIndex] = price
+                    Log.d("TrueCart", "  Zomato #$i REPLACED ₹$prev → ₹$price (strikethrough): \"$rawText\"")
+                } else {
+                    feesFound.add(price)
+                    Log.d("TrueCart", "  Zomato #$i COLLECTED ₹$price (first entry): \"$rawText\"")
+                }
+            }
+            lastWasLabel = false
+        }
+
+        Log.d("TrueCart", "Zomato fees collected: $feesFound  sum=₹${feesFound.sum()}  count=${feesFound.size}")
+
         val sumOfFees = feesFound.sum()
-        
+
+        // feeItemCount = number of distinct fee lines found
         return BillData(
-            subtotal = subtotal,
-            platformFee = sumOfFees,
-            deliveryFee = 0.0,
+            subtotal     = subtotal,
+            platformFee  = sumOfFees,   // all fees summed (Zomato positional gives no per-category breakdown)
+            deliveryFee  = 0.0,
             packagingFee = 0.0,
-            gst = 0.0,
-            surge = 0.0,
-            grandTotal = grandTotal,
+            gst          = 0.0,
+            surge        = 0.0,
+            grandTotal   = grandTotal,  // pre-discount Grand Total for correct getTotalFees()
             feeItemCount = feesFound.size
         )
     }
 
     private fun isLabelMatch(text: String, keywords: List<String>): Boolean {
-        // Precise matching: must be equal or start with the keyword followed by space/symbol
         return keywords.any { kw -> 
             text == kw || text.startsWith("$kw ") || text.startsWith("$kw:") || text.startsWith("$kw ₹")
         }
     }
 
+    /**
+     * Scans screen texts for the most plausible cart subtotal.
+     * Prefers prices in the ₹10–₹9999 range (avoids picking up item unit prices or grand totals).
+     * Returns the LARGEST such price found — typically the cart total shown at the bottom.
+     */
     private fun findPriceFromTexts(texts: List<String>): Double? {
+        val candidates = mutableListOf<Double>()
         for (text in texts) {
             val price = extractPrice(text)
-            if (price != null && price > 10.0 && price < 10000.0) return price
+            if (price != null && price > 10.0 && price < 9999.0) {
+                candidates.add(price)
+            }
         }
-        return null
+        // The cart subtotal is usually the largest price visible (not individual item prices)
+        return candidates.maxOrNull()
     }
 
     private fun extractPrice(text: String): Double? {
         if (!text.contains("₹") && !text.any { it.isDigit() }) return null
         
-        // Find all sequences that look like currency (₹ followed by numbers)
         val rupeeMatches = Regex("₹\\s*([\\d,]+(?:\\.\\d+)?)").findAll(text)
         if (rupeeMatches.any()) {
-            // Always pick the LAST one found in the string (e.g. "₹144 ₹80" -> 80.0)
             return rupeeMatches.last().groupValues[1].replace(",", "").toDoubleOrNull()
         }
         
-        // Fallback: extract last plain numeric sequence
         val matches = Regex("[0-9]+(?:\\.[0-9]+)?").findAll(text)
         return matches.lastOrNull()?.value?.replace(",", "")?.toDoubleOrNull()
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Alert & save
+    // ─────────────────────────────────────────────────────────────────────────
 
     private fun showAlert(message: String) {
         Handler(Looper.getMainLooper()).post {
@@ -460,87 +718,149 @@ class TrueCartAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun saveBillToHistory(packageName: String, bill: BillData) {
+    private fun saveBillToHistory(packageName: String, bill: BillData, isRainy: Boolean) {
+        val signature = "$packageName:${bill.subtotal}:${bill.grandTotal}:${bill.feeItemCount}:${bill.getTotalFees()}"
+        val now = System.currentTimeMillis()
+        if (signature == lastSavedSignature && (now - lastSavedTime) < 30_000L) {
+            Log.d("TrueCart", "Bill already saved recently ($signature), skipping duplicate insert.")
+            return
+        }
+        lastSavedSignature = signature
+        lastSavedTime = now
+
         serviceScope.launch {
             try {
-                Log.d("TrueCart", "PRE-INSERT DATA: Platform=$packageName, Subtotal=${bill.subtotal}, P=${bill.platformFee}, D=${bill.deliveryFee}, G=${bill.gst}, S=${bill.surge}, SC=${bill.smallCartFee}, Total=${bill.getTotalFees()}")
+                val calendar = Calendar.getInstance()
+                val hourBucket = calendar.get(Calendar.HOUR_OF_DAY)
+                val dayOfWeek = calendar.get(Calendar.DAY_OF_WEEK)
+                val isWeekend = dayOfWeek == Calendar.SATURDAY || dayOfWeek == Calendar.SUNDAY
+                val loc = lastKnownLocation
+                val geohash = loc?.let { Geohash.encode(it.latitude, it.longitude, 5) }
+
+                Log.d("TrueCart", "PRE-INSERT DATA: Platform=$packageName, Subtotal=${bill.subtotal}, P=${bill.platformFee}, D=${bill.deliveryFee}, G=${bill.gst}, S=${bill.surge}, SC=${bill.smallCartFee}, OTH=${bill.otherFees}, Total=${bill.getTotalFees()}, isRainy=$isRainy, geohash=$geohash")
                 database.observedBillDao().insert(ObservedBill(
-                    platform = packageName,
-                    city = null,
+                    platform      = packageName,
+                    city          = currentWeather?.cityName,   // real city from weather API
+                    geohash       = geohash,
                     timestampMillis = System.currentTimeMillis(),
-                    itemSubtotal = bill.subtotal,
-                    itemCount = null,
-                    distanceKm = null,
-                    platformFee = bill.platformFee,
-                    deliveryFee = bill.deliveryFee,
-                    packagingFee = bill.packagingFee,
-                    gst = bill.gst,
-                    surgeAmount = bill.surge,
-                    smallCartFee = bill.smallCartFee,
-                    totalFees = bill.getTotalFees()
+                    hourBucket    = hourBucket,
+                    dayOfWeek     = dayOfWeek,
+                    isWeekend     = isWeekend,
+                    itemSubtotal  = bill.subtotal,
+                    itemCount     = null,
+                    distanceKm    = null,
+                    platformFee   = bill.platformFee,
+                    deliveryFee   = bill.deliveryFee,
+                    packagingFee  = bill.packagingFee,
+                    gst           = bill.gst,
+                    surgeAmount   = bill.surge,
+                    smallCartFee  = bill.smallCartFee,
+                    otherFees     = bill.otherFees,
+                    totalFees     = bill.getTotalFees(),
+                    grandTotal    = bill.grandTotal,
+                    isRainy       = isRainy,                     // real weather tag
+                    synced        = false
                 ))
-                Log.d("TrueCart", "Successfully saved bill to history for $packageName")
+                Log.d("TrueCart", "Successfully saved bill to history for $packageName (rainy=$isRainy)")
+                BillUploadWorker.enqueue(applicationContext)
             } catch (e: Exception) {
                 Log.e("TrueCart", "Failed to save bill", e)
             }
         }
     }
 
-    private fun estimateAndShowAlert(platform: PlatformInfo, subtotal: Double) {
+    private suspend fun estimateAndShowAlert(platform: PlatformInfo, subtotal: Double) {
         val calendar = Calendar.getInstance()
-        serviceScope.launch {
-            val estimate = estimator.estimate(platform.canonicalPackage, null, subtotal, null, calendar.get(Calendar.HOUR_OF_DAY), calendar.get(Calendar.DAY_OF_WEEK))
-            val timeComparison = estimator.getTimeBasedComparison(platform.canonicalPackage, null, subtotal, System.currentTimeMillis())
-            val historicalInsight = if (timeComparison == null) estimator.getBestTimeInsight(platform.canonicalPackage, System.currentTimeMillis()) else null
+        val hourOfDay = calendar.get(Calendar.HOUR_OF_DAY)
+        val dayOfWeek = calendar.get(Calendar.DAY_OF_WEEK)
+        val isWeekend = dayOfWeek == Calendar.SATURDAY || dayOfWeek == Calendar.SUNDAY
+        val weather = currentWeather
+        val isRainy = weather?.isRaining
+        val loc = lastKnownLocation
+        val geohash = loc?.let { Geohash.encode(it.latitude, it.longitude, 5) }
 
-            withContext(Dispatchers.Main) {
-                var message = if (estimate.noDataAvailable) {
-                    "[${platform.displayName}] No history yet"
-                } else {
-                    val low = estimate.lowEstimate ?: 0.0
-                    val high = estimate.highEstimate ?: 0.0
-                    val feeText = if (low == high) {
-                        "₹${String.format("%.0f", low)}"
-                    } else {
-                        "₹${String.format("%.0f", low)}–₹${String.format("%.0f", high)}"
-                    }
-                    val confText = if (estimate.sampleSize < 5) " (${estimate.sampleSize} bills)" else ""
-                    "[${platform.displayName}] Est. Fees: $feeText$confText"
-                }
+        val communityResult = communityEstimator.estimate(
+            platform = platform.canonicalPackage,
+            geohash = geohash,
+            city = weather?.cityName,
+            hourOfDay = hourOfDay,
+            isWeekend = isWeekend,
+            isRaining = isRainy,
+            itemSubtotal = subtotal
+        )
 
-                message += "\n---\n"
+        val timeComparison = estimator.getTimeBasedComparison(
+            platform.canonicalPackage, null, subtotal, System.currentTimeMillis()
+        )
+        val historicalInsight = if (timeComparison == null)
+            estimator.getBestTimeInsight(platform.canonicalPackage, System.currentTimeMillis())
+        else null
 
-                when {
-                    timeComparison != null -> {
-                        val currentTotal = subtotal + timeComparison.currentFee
-                        val futureTotal = subtotal + timeComparison.futureFee
-                        if (timeComparison.shouldWait) {
-                            message += "Now (${timeComparison.currentTimeStr}): ₹${String.format("%.0f", currentTotal)}\n" +
-                                    "At ${timeComparison.futureTimeStr}: ₹${String.format("%.0f", futureTotal)}\n" +
-                                    "⏳ Wait ${timeComparison.waitMins} mins → save ₹${String.format("%.0f", timeComparison.savings)}"
-                        } else {
-                            message += "Order NOW (${timeComparison.currentTimeStr}): ₹${String.format("%.0f", currentTotal)}\n" +
-                                    "In ${timeComparison.waitMins} mins fees rise to ₹${String.format("%.0f", futureTotal)}\n" +
-                                    "✅ Save ₹${String.format("%.0f", timeComparison.savings)} by ordering NOW"
-                        }
-                    }
-                    historicalInsight != null && historicalInsight.potentialSavings >= 5.0 -> {
-                        val save = historicalInsight.potentialSavings
-                        // Pick a practical wait suggestion based on savings — don't show real clock minutes
-                        val waitSuggestion = when {
-                            save >= 30 -> "~1 hr"
-                            save >= 15 -> "~30 mins"
-                            else       -> "~20 mins"
-                        }
-                        message += "⏳ Order after $waitSuggestion → save ₹${String.format("%.0f", save)}"
-                    }
-                    else -> {
-                        message += "No history yet. Place an order to start tracking!"
-                    }
-                }
+        val rainSurge = if (isRainy == true) estimator.getRainSurgeEstimate(platform.canonicalPackage) else null
 
-                triggerBubbleAlert(message)
+        withContext(Dispatchers.Main) {
+            var message = if (communityResult.noData) {
+                "[${platform.displayName}] No history yet"
+            } else {
+                val low = communityResult.lowEstimate
+                val high = communityResult.highEstimate
+                val feeText = if (low == high) "₹${String.format("%.0f", low)}"
+                              else "₹${String.format("%.0f", low)}–₹${String.format("%.0f", high)}"
+                val badge = if (communityResult.stage == 6) "(Offline — using your data)"
+                            else "Based on ${communityResult.sampleSize} orders · ${communityResult.scope}"
+                "[${platform.displayName}] Est. fees: $feeText\n$badge"
             }
+
+            message += "\n---\n"
+
+            // Time-based advice
+            when {
+                timeComparison != null -> {
+                    val currentTotal = subtotal + timeComparison.currentFee
+                    val futureTotal  = subtotal + timeComparison.futureFee
+                    if (timeComparison.shouldWait) {
+                        message += "Now (${timeComparison.currentTimeStr}): ₹${String.format("%.0f", currentTotal)}\n" +
+                                   "At ${timeComparison.futureTimeStr}: ₹${String.format("%.0f", futureTotal)}\n" +
+                                   "⏳ Wait ${timeComparison.waitMins} mins → save ₹${String.format("%.0f", timeComparison.savings)}"
+                    } else {
+                        message += "Order NOW (${timeComparison.currentTimeStr}): ₹${String.format("%.0f", currentTotal)}\n" +
+                                   "In ${timeComparison.waitMins} mins fees rise to ₹${String.format("%.0f", futureTotal)}\n" +
+                                   "✅ Save ₹${String.format("%.0f", timeComparison.savings)} by ordering NOW"
+                    }
+                }
+                historicalInsight != null && historicalInsight.potentialSavings >= 5.0 -> {
+                    val save = historicalInsight.potentialSavings
+                    val waitSuggestion = when {
+                        save >= 30 -> "~1 hr"
+                        save >= 15 -> "~30 mins"
+                        else       -> "~20 mins"
+                    }
+                    message += "⏳ Order after $waitSuggestion → save ₹${String.format("%.0f", save)}"
+                }
+                else -> {
+                    message += "No timing insight yet. More orders refine the curve!"
+                }
+            }
+
+            // Rain block
+            if (isRainy == true && weather != null) {
+                message += "\n---\n"
+                if (rainSurge != null) {
+                    message += "${rainSurge.label}\n" +
+                               "Clear avg: ₹${String.format("%.0f", rainSurge.avgClearFee)} → " +
+                               "Rain avg: ₹${String.format("%.0f", rainSurge.avgRainyFee)}\n" +
+                               "(${rainSurge.rainyBillCount} rainy vs ${rainSurge.clearBillCount} clear orders)"
+                } else {
+                    message += when (weather.surgeCategory) {
+                        RainSurgeCategory.LIGHT    -> "🌦️ Light rain (${weather.description})\nExpect slight surge — order now if possible"
+                        RainSurgeCategory.MODERATE -> "🌧️ Moderate rain (${weather.description})\nSurge fees likely — consider waiting if non-urgent"
+                        RainSurgeCategory.HEAVY    -> "⛈️ Heavy rain/storm!\nHigh surge expected — place order only if urgent"
+                        RainSurgeCategory.NONE     -> ""
+                    }
+                }
+            }
+
+            triggerBubbleAlert(message)
         }
     }
 
@@ -574,9 +894,11 @@ class TrueCartAccessibilityService : AccessibilityService() {
         val surge: Double,
         val grandTotal: Double? = null,
         val feeItemCount: Int = 0,
-        val smallCartFee: Double = 0.0
+        val smallCartFee: Double = 0.0,
+        val otherFees: Double = 0.0
     ) {
-        fun isComplete(): Boolean = platformFee > 0 || deliveryFee > 0 || packagingFee > 0 || smallCartFee > 0
-        fun getTotalFees(): Double = if (grandTotal != null) grandTotal - subtotal else platformFee + deliveryFee + packagingFee + gst + surge + smallCartFee
+        fun isComplete(): Boolean = platformFee > 0 || deliveryFee > 0 || packagingFee > 0 || smallCartFee > 0 || otherFees > 0
+        fun getTotalFees(): Double = if (grandTotal != null) grandTotal - subtotal
+                                    else platformFee + deliveryFee + packagingFee + gst + surge + smallCartFee + otherFees
     }
 }

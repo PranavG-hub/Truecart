@@ -119,9 +119,18 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         currentTimeMillis: Long
     ): TimeComparisonResult? {
         val thirtyDaysAgo = currentTimeMillis - (30L * 24 * 60 * 60 * 1000)
+        // Exclude bills whose totalFees is ≤ 0 — these are artefacts of parsing failures
+        // (e.g. grandTotal < subtotal because a coupon was mistakenly counted).
         val recentBills = dao.getRecentByPlatform(platform, thirtyDaysAgo)
+            .filter { it.totalFees > 0 }
 
         if (recentBills.isEmpty()) return null
+        // Need at least 5 clean bills to produce a meaningful time-based comparison.
+        // With fewer bills there is too little data per 30-minute bucket to be reliable.
+        if (recentBills.size < 5) {
+            Log.d("TrueCartDebug", "TimeComparison skipped: only ${recentBills.size} valid bills (need ≥ 5)")
+            return null
+        }
 
         // Try with subtotal bucket filter first; fall back to all bills if too few
         val subtotalBucket = getSubtotalBucket(itemSubtotal)
@@ -132,7 +141,7 @@ class FeeEstimator(private val dao: ObservedBillDao) {
             // Drop subtotal filter but keep city
             relevantBills = recentBills.filter { city == null || it.city == city }
         }
-        if (relevantBills.size < 3) {
+        if (relevantBills.size < 5) {
             // Drop city filter too
             relevantBills = recentBills
         }
@@ -238,7 +247,11 @@ class FeeEstimator(private val dao: ObservedBillDao) {
      */
     suspend fun getBestTimeInsight(platform: String, currentTimeMillis: Long): HistoricalInsight? {
         val allBills = dao.getAllBills().filter { it.platform == platform && it.totalFees > 0 }
-        if (allBills.isEmpty()) return null
+        // Require at least 5 bills so that a single midnight order doesn't create phantom advice
+        if (allBills.size < 5) {
+            Log.d("TrueCartDebug", "HistoricalInsight skipped: only ${allBills.size} valid bills (need ≥ 5)")
+            return null
+        }
 
         val calendar = Calendar.getInstance()
 
@@ -249,10 +262,15 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         }
         val hourAvgFee = byHour.mapValues { (_, bills) -> bills.map { it.totalFees }.average() }
 
+        // Need data across at least 2 different hours — otherwise cheapest == priciest
+        if (hourAvgFee.size < 2) return null
+
         val cheapestEntry = hourAvgFee.minByOrNull { it.value } ?: return null
-        val currentEntry  = hourAvgFee.maxByOrNull { it.value } ?: return null // priciest = likely now
+        val currentEntry  = hourAvgFee.maxByOrNull { it.value } ?: return null // priciest hour
 
         val savings = currentEntry.value - cheapestEntry.value
+        // Only worth showing if there's a meaningful savings difference
+        if (savings < 5.0) return null
 
         // Calculate minutes from now until cheapest hour starts
         calendar.timeInMillis = currentTimeMillis
@@ -374,4 +392,56 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         val index = ceil(percentile * sortedValues.size).toInt() - 1
         return sortedValues[index.coerceIn(0, sortedValues.size - 1)]
     }
+
+    /**
+     * Compares rainy-day bills to clear-day bills for [platform].
+     * Returns a [RainSurgeEstimate] describing how much extra users typically pay during rain,
+     * or null if there aren't enough bills to make a meaningful comparison.
+     */
+    suspend fun getRainSurgeEstimate(platform: String): RainSurgeEstimate? {
+        val rainyBills = dao.getBillsByRain(platform, rainy = true).filter { it.totalFees > 0 }
+        val clearBills = dao.getBillsByRain(platform, rainy = false).filter { it.totalFees > 0 }
+
+        Log.d("TrueCartDebug", "RainSurge: ${rainyBills.size} rainy bills, ${clearBills.size} clear bills for $platform")
+
+        // Need at least 1 rainy bill and 1 clear bill to compare
+        if (rainyBills.isEmpty() || clearBills.isEmpty()) return null
+
+        val avgRainy = rainyBills.map { it.totalFees }.average()
+        val avgClear = clearBills.map { it.totalFees }.average()
+        val surgeDelta = avgRainy - avgClear
+
+        // Only report if rain makes a noticeable difference (≥ ₹5)
+        if (surgeDelta < 5.0) return null
+
+        val label = when {
+            surgeDelta >= 50 -> "🌧️ Heavy rain surge expected"
+            surgeDelta >= 20 -> "🌧️ Rain surge likely"
+            else             -> "🌦️ Slight rain fee increase"
+        }
+
+        Log.d("TrueCartDebug", "RainSurge: avgClear=₹$avgClear, avgRainy=₹$avgRainy, delta=₹$surgeDelta")
+
+        return RainSurgeEstimate(
+            surgeDelta    = surgeDelta,
+            avgClearFee   = avgClear,
+            avgRainyFee   = avgRainy,
+            rainyBillCount = rainyBills.size,
+            clearBillCount = clearBills.size,
+            label         = label
+        )
+    }
 }
+
+/** Result of rain-surge analysis from historical data. */
+data class RainSurgeEstimate(
+    /** Average extra fee paid during rain vs clear weather */
+    val surgeDelta: Double,
+    val avgClearFee: Double,
+    val avgRainyFee: Double,
+    val rainyBillCount: Int,
+    val clearBillCount: Int,
+    /** Short human-readable label for the bubble */
+    val label: String
+)
+

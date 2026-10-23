@@ -37,13 +37,13 @@ object PlatformConfig {
             packagePatterns = listOf("zomato"),
             canonicalPackage = "com.zomato.android",
             labels = FeeLabels(
-                subtotal    = listOf("item total", "subtotal"),
-                platformFee = listOf("platform fee"),
-                delivery    = listOf("delivery partner fee", "delivery fee", "delivery charge"),
+                subtotal    = listOf("item total", "items total", "subtotal", "cart total"),
+                platformFee = listOf("platform fee", "platform charges"),
+                delivery    = listOf("delivery partner fee", "delivery fee", "delivery charge", "delivery charges"),
                 packaging   = listOf("restaurant packaging charges", "packaging charges", "packaging fee", "packaging"),
-                gst         = listOf("gst (govt. taxes)", "gst", "taxes"),
+                gst         = listOf("gst (govt. taxes)", "gst", "taxes", "govt taxes"),
                 surge       = listOf("surge", "rain surge", "night surge"),
-                grandTotal  = listOf("to pay")
+                grandTotal  = listOf("to pay", "grand total", "total")
             )
         ),
 
@@ -53,13 +53,13 @@ object PlatformConfig {
             packagePatterns = listOf("swiggy"),
             canonicalPackage = "in.swiggy.android",
             labels = FeeLabels(
-                subtotal    = listOf("item total", "items total", "subtotal"),
-                platformFee = listOf("platform fee"),
-                delivery    = listOf("delivery fee", "delivery charges"),
+                subtotal    = listOf("item total", "items total", "subtotal", "cart total"),
+                platformFee = listOf("platform fee", "platform charges"),
+                delivery    = listOf("delivery fee", "delivery charges", "delivery partner fee"),
                 packaging   = listOf("packing charges", "packaging charges", "packaging fee"),
                 gst         = listOf("gst", "taxes"),
                 surge       = listOf("surge", "peak hour charge", "bad weather fee"),
-                grandTotal  = listOf("to pay", "total payable", "grand total", "bill total")
+                grandTotal  = listOf("to pay", "total payable", "grand total", "bill total", "total")
             )
         ),
 
@@ -69,13 +69,13 @@ object PlatformConfig {
             packagePatterns = listOf("zepto"),
             canonicalPackage = "com.zepto.app",
             labels = FeeLabels(
-                subtotal    = listOf("item total", "subtotal", "mrp total"),
-                platformFee = listOf("handling fee", "platform fee"),
+                subtotal    = listOf("item total", "items total", "subtotal", "mrp total", "cart value"),
+                platformFee = listOf("handling fee", "handling charge", "handling charges", "platform fee"),
                 delivery    = listOf("delivery fee", "delivery charges"),
                 packaging   = listOf("packaging fee", "packaging charges", "packaging"),
                 gst         = listOf("gst", "taxes", "tax"),
                 surge       = listOf("surge", "peak hour"),
-                grandTotal  = listOf("amount to pay", "to pay", "total amount", "total")
+                grandTotal  = listOf("amount to pay", "to pay", "total amount", "total", "grand total")
             )
         ),
 
@@ -85,13 +85,13 @@ object PlatformConfig {
             canonicalPackage = "com.grofers.customerapp",
             labels = FeeLabels(
                 subtotal    = listOf("items total", "item total", "mrp total", "subtotal"),
-                platformFee = listOf("handling charge", "handling fee", "platform fee"),
-                delivery    = listOf("delivery charge", "delivery fee", "delivery charges", "delivery partner fee"),
-                packaging   = listOf("packaging fee", "packing fee"),
-                gst         = listOf("gst"),
+                platformFee = listOf("handling charge", "handling charges", "handling fee", "handling fees", "platform fee"),
+                delivery    = listOf("delivery charge", "delivery charges", "delivery fee", "delivery fees", "delivery partner fee"),
+                packaging   = listOf("packaging fee", "packing fee", "packaging charges"),
+                gst         = listOf("gst", "taxes"),
                 surge       = listOf("surge", "peak"),
                 smallCart   = listOf("small cart charge", "small cart fee"),
-                grandTotal  = listOf("grand total", "to pay", "bill total", "total amount", "payable amount")
+                grandTotal  = listOf("grand total", "to pay", "bill total", "total amount", "payable amount", "total")
             )
         ),
 
