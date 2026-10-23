@@ -42,7 +42,7 @@ object PlatformConfig {
                 delivery    = listOf("delivery partner fee", "delivery fee", "delivery charge", "delivery charges"),
                 packaging   = listOf("restaurant packaging charges", "packaging charges", "packaging fee", "packaging"),
                 gst         = listOf("gst (govt. taxes)", "gst", "taxes", "govt taxes"),
-                surge       = listOf("surge", "rain surge", "night surge"),
+                surge       = listOf("late night convenience charge", "late night charge", "convenience fee", "convenience charge", "surge", "rain surge", "night surge"),
                 grandTotal  = listOf("to pay", "grand total", "total")
             )
         ),
@@ -58,7 +58,7 @@ object PlatformConfig {
                 delivery    = listOf("delivery fee", "delivery charges", "delivery partner fee"),
                 packaging   = listOf("packing charges", "packaging charges", "packaging fee"),
                 gst         = listOf("gst", "taxes"),
-                surge       = listOf("surge", "peak hour charge", "bad weather fee"),
+                surge       = listOf("late night convenience charge", "late night charge", "convenience fee", "convenience charge", "night surge", "surge", "peak hour charge", "bad weather fee", "rain fee"),
                 grandTotal  = listOf("to pay", "total payable", "grand total", "bill total", "total")
             )
         ),
@@ -74,7 +74,7 @@ object PlatformConfig {
                 delivery    = listOf("delivery fee", "delivery charges"),
                 packaging   = listOf("packaging fee", "packaging charges", "packaging"),
                 gst         = listOf("gst", "taxes", "tax"),
-                surge       = listOf("surge", "peak hour"),
+                surge       = listOf("late night convenience charge", "late night charge", "convenience fee", "convenience charge", "night charge", "surge", "peak hour", "rain fee"),
                 grandTotal  = listOf("amount to pay", "to pay", "total amount", "total", "grand total")
             )
         ),
@@ -89,7 +89,7 @@ object PlatformConfig {
                 delivery    = listOf("delivery charge", "delivery charges", "delivery fee", "delivery fees", "delivery partner fee"),
                 packaging   = listOf("packaging fee", "packing fee", "packaging charges"),
                 gst         = listOf("gst", "taxes"),
-                surge       = listOf("surge", "peak"),
+                surge       = listOf("late night convenience charge", "late night charge", "night convenience charge", "night charge", "convenience charge", "convenience fee", "surge", "peak", "rain surge", "high demand fee"),
                 smallCart   = listOf("small cart charge", "small cart fee"),
                 grandTotal  = listOf("grand total", "to pay", "bill total", "total amount", "payable amount", "total")
             )
