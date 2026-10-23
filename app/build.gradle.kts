@@ -11,22 +11,20 @@ android {
     defaultConfig {
         applicationId = "com.example.truecart"
         minSdk = 26
-        targetSdk = 33
-        versionCode = 2
-        versionName = "1.1"
+        targetSdk = 34
+        versionCode = 3
+        versionName = "1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
-            optimization {
-                enable = false
-            }
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
         debug {
-            // Debug-only flag for mock data sources (never in release)
-            buildConfigField("boolean", "ENABLE_MOCK_DATA", "true")
+            buildConfigField("boolean", "ENABLE_MOCK_DATA", "false")
         }
     }
     buildFeatures {
