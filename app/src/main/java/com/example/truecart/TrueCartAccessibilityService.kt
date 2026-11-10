@@ -341,7 +341,15 @@ class TrueCartAccessibilityService : AccessibilityService() {
                 }.trimEnd()
             }
 
-            var alertMsg = "[${platform.displayName}] Fees: ₹${String.format("%.0f", hiddenFees)}\n$feeBreakdown"
+            val diffLine = if (billData.grandTotal != null) {
+                "Cart ₹${String.format("%.0f", billData.subtotal)} → Total ₹${String.format("%.0f", billData.grandTotal)}"
+            } else ""
+
+            var alertMsg = if (feeBreakdown.isNotEmpty() && !feeBreakdown.startsWith("Cart")) {
+                "[${platform.displayName}] Fees: ₹${String.format("%.0f", hiddenFees)}\n$diffLine\n$feeBreakdown"
+            } else {
+                "[${platform.displayName}] Fees: ₹${String.format("%.0f", hiddenFees)}\n$diffLine"
+            }
             if (isRainy && weather != null) {
                 alertMsg += "\n${getRainLine(weather, platform.canonicalPackage)}"
             }
@@ -446,11 +454,67 @@ class TrueCartAccessibilityService : AccessibilityService() {
     }
 
     private fun extractBillDataFromTexts(texts: List<String>, labels: FeeLabels, platformName: String): BillData? {
-        if (platformName == "Zomato") {
-            return extractZomatoPositional(texts, labels)
+        // 1. Locate Subtotal anchor on screen
+        val subtotalKeywords = labels.subtotal + listOf("item total", "items total", "items", "subtotal", "mrp total", "cart total", "cart value", "ticket price", "base price")
+        val itIndex = texts.indexOfFirst { s ->
+            val lower = s.lowercase().trim()
+            subtotalKeywords.any { kw -> lower == kw || lower.startsWith("$kw ") || lower.startsWith("$kw:") || lower.startsWith("$kw ₹") || lower.contains(kw) }
         }
+        if (itIndex == -1) return null
 
-        var subtotal: Double? = null
+        // 2. Extract Subtotal price (supports same node or subsequent nodes, automatically ignoring discount badges)
+        var subtotal = 0.0
+        var subtotalPriceIndex = itIndex
+        val inSameNode = extractPrice(texts[itIndex])
+        if (inSameNode != null && inSameNode > 0.0) {
+            subtotal = inSameNode
+        } else {
+            for (offset in 1..3) {
+                if (itIndex + offset < texts.size) {
+                    val p = extractPrice(texts[itIndex + offset])
+                    if (p != null && p > 0.0) {
+                        subtotal = p
+                        subtotalPriceIndex = itIndex + offset
+                        break
+                    }
+                }
+            }
+        }
+        if (subtotal <= 0.0) return null
+
+        // 3. Locate Grand Total anchor on screen (must appear after Subtotal)
+        val grandTotalKeywords = labels.grandTotal + listOf("grand total", "total payable", "total amount", "payable amount", "bill total", "amount to pay", "to pay", "total")
+        val gtCandidates = texts.mapIndexed { idx, s -> idx to s }
+            .filter { it.first > itIndex }
+            .filter { (_, s) ->
+                val lower = s.lowercase().trim()
+                grandTotalKeywords.any { kw -> lower == kw || lower.startsWith("$kw ") || lower.startsWith("$kw:") || lower.startsWith("$kw ₹") || lower.contains(kw) }
+            }
+        if (gtCandidates.isEmpty()) return null
+
+        // Prefer "grand total" if present; otherwise use the first total anchor (e.g. "to pay")
+        val gtIndex = gtCandidates.firstOrNull { it.second.lowercase().contains("grand total") }?.first
+            ?: gtCandidates.first().first
+
+        // Extract Grand Total price
+        var grandTotal: Double? = extractPrice(texts[gtIndex])
+        if (grandTotal == null || grandTotal <= 0.0) {
+            for (offset in 1..3) {
+                if (gtIndex + offset < texts.size) {
+                    val p = extractPrice(texts[gtIndex + offset])
+                    if (p != null && p > 0.0) {
+                        grandTotal = p
+                        break
+                    }
+                }
+            }
+        }
+        if (grandTotal == null || grandTotal <= 0.0) return null
+
+        // Real difference calculated directly from live UI numbers
+        val realDifference = (grandTotal - subtotal).coerceAtLeast(0.0)
+
+        // 4. Dynamically scan all fee lines between Subtotal and Grand Total
         var platformFee = 0.0
         var deliveryFee = 0.0
         var packagingFee = 0.0
@@ -458,105 +522,81 @@ class TrueCartAccessibilityService : AccessibilityService() {
         var surge = 0.0
         var smallCartFee = 0.0
         var otherFees = 0.0
-        var grandTotal: Double? = null
         var feeItemCount = 0
-        
-        val combinedRegex = Regex("""^(.*?)\s*([₹]?\s*(?:[\d,]+(?:\.\d+)?\s*[₹]?\s*)+)$""")
-        val foundLabels = mutableSetOf<String>()
 
-        for (i in 0 until texts.size) {
-            val rawText = texts[i]
-            val text = rawText.lowercase().trim()
-            
-            // Try extracting price embedded in this node, or look ahead up to 3 nodes (skipping badge/discount nodes)
-            var price: Double? = null
-            val match = combinedRegex.find(rawText)
-            if (match != null) {
-                val labelPart = match.groups[1]?.value?.lowercase()?.trim() ?: ""
-                val pricePart = match.groups[2]?.value ?: ""
-                price = extractPrice(pricePart)
-                if (price != null) {
-                    when {
-                        isLabelMatch(labelPart, labels.subtotal) && !foundLabels.contains("subtotal") -> {
-                            subtotal = price; foundLabels.add("subtotal")
-                        }
-                        isLabelMatch(labelPart, labels.platformFee) && !foundLabels.contains("platform") -> {
-                            platformFee = price; feeItemCount++; foundLabels.add("platform")
-                        }
-                        isLabelMatch(labelPart, labels.delivery) && !foundLabels.contains("delivery") -> {
-                            deliveryFee = price; feeItemCount++; foundLabels.add("delivery")
-                        }
-                        isLabelMatch(labelPart, labels.packaging) && !foundLabels.contains("packaging") -> {
-                            packagingFee = price; feeItemCount++; foundLabels.add("packaging")
-                        }
-                        isLabelMatch(labelPart, labels.gst) && !foundLabels.contains("gst") -> {
-                            gst = price; feeItemCount++; foundLabels.add("gst")
-                        }
-                        isLabelMatch(labelPart, labels.surge) && !foundLabels.contains("surge") -> {
-                            surge = price; feeItemCount++; foundLabels.add("surge")
-                        }
-                        isLabelMatch(labelPart, labels.smallCart) && !foundLabels.contains("smallcart") -> {
-                            smallCartFee = price; feeItemCount++; foundLabels.add("smallcart")
-                        }
-                        isLabelMatch(labelPart, labels.grandTotal) && !foundLabels.contains("grand") -> {
-                            grandTotal = price; foundLabels.add("grand")
-                        }
-                    }
-                    continue
-                }
+        val skipWords = listOf("coupon", "discount", "promo", "offer", "cashback", "you saved", "savings", "bill details")
+
+        var i = subtotalPriceIndex + 1
+        var lastLabel = ""
+        while (i < gtIndex) {
+            val raw = texts[i].trim()
+            val lower = raw.lowercase()
+
+            if (raw.isEmpty() || skipWords.any { lower.contains(it) } || raw.startsWith("-")) {
+                i++
+                continue
             }
 
-            // Lookahead up to 3 nodes for separate price node (e.g. "Items total" -> "Saved ₹245" -> "₹499 ₹254")
-            for (offset in 1..3) {
-                if (i + offset < texts.size) {
-                    val candidate = extractPrice(texts[i + offset])
-                    if (candidate != null) {
-                        price = candidate
-                        break
+            var linePrice: Double? = null
+            var label = ""
+
+            // Check if price is in this node
+            val pInNode = extractPrice(raw)
+            if (pInNode != null && (lower.contains("₹") || lower.contains("free") || raw.any { it.isDigit() })) {
+                linePrice = pInNode
+                label = if (lastLabel.isNotEmpty()) lastLabel else lower
+                lastLabel = ""
+            } else if (extractPrice(raw) == null && !raw.any { it.isDigit() }) {
+                // This is a label node (e.g. "Handling charge" or "Delivery charge")
+                lastLabel = lower
+                // Check if next node has the price
+                if (i + 1 < gtIndex) {
+                    val nextP = extractPrice(texts[i + 1])
+                    if (nextP != null) {
+                        linePrice = nextP
+                        label = lastLabel
+                        lastLabel = ""
+                        i++ // advance past price node
                     }
                 }
             }
 
-            if (price != null) {
+            if (linePrice != null) {
+                feeItemCount++
                 when {
-                    isLabelMatch(text, labels.subtotal) && !foundLabels.contains("subtotal") -> {
-                        subtotal = price; foundLabels.add("subtotal")
-                    }
-                    isLabelMatch(text, labels.platformFee) && !foundLabels.contains("platform") -> {
-                        platformFee = price; feeItemCount++; foundLabels.add("platform")
-                    }
-                    isLabelMatch(text, labels.delivery) && !foundLabels.contains("delivery") -> {
-                        deliveryFee = price; feeItemCount++; foundLabels.add("delivery")
-                    }
-                    isLabelMatch(text, labels.packaging) && !foundLabels.contains("packaging") -> {
-                        packagingFee = price; feeItemCount++; foundLabels.add("packaging")
-                    }
-                    isLabelMatch(text, labels.gst) && !foundLabels.contains("gst") -> {
-                        gst = price; feeItemCount++; foundLabels.add("gst")
-                    }
-                    isLabelMatch(text, labels.surge) && !foundLabels.contains("surge") -> {
-                        surge = price; feeItemCount++; foundLabels.add("surge")
-                    }
-                    isLabelMatch(text, labels.smallCart) && !foundLabels.contains("smallcart") -> {
-                        smallCartFee = price; feeItemCount++; foundLabels.add("smallcart")
-                    }
-                    isLabelMatch(text, labels.grandTotal) && !foundLabels.contains("grand") -> {
-                        grandTotal = price; foundLabels.add("grand")
-                    }
-                    // Capture uncategorized fee lines between subtotal and grandTotal
-                    foundLabels.contains("subtotal") && !foundLabels.contains("grand") &&
-                    !text.contains("total") && !text.contains("saved") && !text.contains("bill") &&
-                    !text.contains("coupon") && !text.contains("discount") && price > 0.0 -> {
-                        otherFees += price
-                        feeItemCount++
-                        foundLabels.add("other_$i")
-                    }
+                    label.contains("deliver") -> deliveryFee = linePrice
+                    label.contains("handl") || label.contains("platform") -> platformFee = linePrice
+                    label.contains("pack") || label.contains("bag") -> packagingFee = linePrice
+                    label.contains("gst") || label.contains("tax") -> gst = linePrice
+                    label.contains("surge") || label.contains("night") || label.contains("convenience") ||
+                    label.contains("rain") || label.contains("peak") || label.contains("demand") -> surge = linePrice
+                    label.contains("small") -> smallCartFee = linePrice
+                    else -> otherFees += linePrice
                 }
             }
+            i++
         }
-        return if (subtotal != null || grandTotal != null) {
-            BillData(subtotal ?: 0.0, platformFee, deliveryFee, packagingFee, gst, surge, grandTotal, feeItemCount, smallCartFee, otherFees)
-        } else null
+
+        // Fallback: If individual lines weren't itemized separately (e.g. collapsed Zomato fees),
+        // assign the live UI difference to platformFee so the exact rupee difference is preserved!
+        val sumCategorized = platformFee + deliveryFee + packagingFee + gst + surge + smallCartFee + otherFees
+        if (sumCategorized == 0.0 && realDifference > 0.0) {
+            platformFee = realDifference
+            feeItemCount = 1
+        }
+
+        return BillData(
+            subtotal = subtotal,
+            platformFee = platformFee,
+            deliveryFee = deliveryFee,
+            packagingFee = packagingFee,
+            gst = gst,
+            surge = surge,
+            grandTotal = grandTotal,
+            feeItemCount = feeItemCount.coerceAtLeast(1),
+            smallCartFee = smallCartFee,
+            otherFees = otherFees
+        )
     }
 
     private fun extractZomatoPositional(texts: List<String>, labels: FeeLabels): BillData? {
