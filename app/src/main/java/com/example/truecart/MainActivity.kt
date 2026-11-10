@@ -14,8 +14,13 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.truecart.data.TrueCartDatabase
+import com.example.truecart.sync.FirebaseRepository
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.ktx.firestore
+import com.google.firebase.ktx.Firebase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
@@ -34,14 +39,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        val btnRefresh = findViewById<Button>(R.id.btn_refresh_data)
-        val btnClear   = findViewById<Button>(R.id.btn_clear_data)
+        val btnRefresh  = findViewById<Button>(R.id.btn_refresh_data)
+        val btnClear    = findViewById<Button>(R.id.btn_clear_data)
         val btnSettings = findViewById<Button>(R.id.btn_open_settings)
         val btnDebug    = findViewById<Button>(R.id.btn_open_debug)
-        val tvData     = findViewById<TextView>(R.id.tv_raw_data)
+        val tvData      = findViewById<TextView>(R.id.tv_raw_data)
 
-        btnRefresh.setOnClickListener { refreshData(tvData, showToast = true) }
-        btnClear.setOnClickListener   { clearData(tvData) }
+        btnRefresh.setOnClickListener  { refreshData(tvData, showToast = true) }
+        btnClear.setOnClickListener    { clearData(tvData) }
         btnSettings.setOnClickListener {
             startActivity(Intent(this, com.example.truecart.ui.SettingsActivity::class.java))
         }
@@ -75,33 +80,85 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Fetches the latest 200 records from Firebase Firestore (all devices / all users).
+     * Falls back to the local Room DB if Firebase is unreachable.
+     */
     private fun refreshData(tv: TextView, showToast: Boolean = false) {
         lifecycleScope.launch {
-            val db    = TrueCartDatabase.getDatabase(this@MainActivity)
-            val bills = withContext(Dispatchers.IO) { db.observedBillDao().getAllBills() }
-
-            val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+            val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+                .format(java.util.Date())
             val sb = StringBuilder()
-            sb.append("⏱ Last refreshed: $timestamp | ${bills.size} record(s)\n\n")
 
-            if (bills.isEmpty()) {
-                sb.append("No data in ObservedBill table.")
-            } else {
-                bills.forEach { b ->
-                    val rainTag = when (b.isRainy) {
-                        true -> "🌧️"
-                        false -> "☀️"
-                        null -> "☁️"
+            try {
+                // ── Primary: read from Firebase (shows ALL phones' data) ──────────
+                val snapshot = withContext(Dispatchers.IO) {
+                    Firebase.firestore
+                        .collection(FirebaseRepository.COLLECTION)
+                        .orderBy("timestamp_utc", Query.Direction.DESCENDING)
+                        .limit(200)
+                        .get()
+                        .await()
+                }
+
+                val docs = snapshot.documents
+                sb.append("⏱ Last refreshed: $timestamp | ${docs.size} record(s) [all devices]\n\n")
+
+                if (docs.isEmpty()) {
+                    sb.append("No data in Firebase yet.\nCapture a bill using the accessibility service first.")
+                } else {
+                    docs.forEach { doc ->
+                        val platform    = doc.getString("platform") ?: "?"
+                        val city        = doc.getString("city")?.takeIf { it.isNotBlank() } ?: "N/A"
+                        val subtotal    = doc.getDouble("item_subtotal") ?: 0.0
+                        val platformFee = doc.getDouble("platform_fee") ?: 0.0
+                        val deliveryFee = doc.getDouble("delivery_fee") ?: 0.0
+                        val packFee     = doc.getDouble("packaging_fee") ?: 0.0
+                        val gst         = doc.getDouble("gst") ?: 0.0
+                        val surge       = doc.getDouble("surge_fee") ?: 0.0
+                        val smallCart   = doc.getDouble("small_cart_fee") ?: 0.0
+                        val totalFees   = doc.getDouble("total_fees") ?: 0.0
+                        val isRainy     = doc.getBoolean("is_raining")
+                        val uid         = doc.getString("uid")?.takeLast(6) ?: "??????"
+
+                        val rainTag = when (isRainy) {
+                            true  -> "🌧️"
+                            false -> "☀️"
+                            null  -> "☁️"
+                        }
+                        sb.append("$rainTag PL:$platform | CT:$city | UID:…$uid\n" +
+                                  "SUB:₹$subtotal | PF:₹$platformFee | DF:₹$deliveryFee | " +
+                                  "PK:₹$packFee | GST:₹$gst | S:₹$surge | " +
+                                  "SC:₹$smallCart | TOT:₹$totalFees\n\n")
                     }
-                    sb.append("ID:${b.id} $rainTag | PL:${b.platform} | CT:${b.city ?: "N/A"} | " +
-                              "SUB:₹${b.itemSubtotal} | PF:₹${b.platformFee} | DF:₹${b.deliveryFee} | " +
-                              "PK:₹${b.packagingFee} | GST:₹${b.gst} | S:₹${b.surgeAmount} | " +
-                              "SC:₹${b.smallCartFee} | TOT:₹${b.totalFees}\n\n")
+                }
+
+            } catch (e: Exception) {
+                // ── Fallback: local Room DB if Firebase fails ─────────────────────
+                val db    = TrueCartDatabase.getDatabase(this@MainActivity)
+                val bills = withContext(Dispatchers.IO) { db.observedBillDao().getAllBills() }
+                sb.append("⚠️ Firebase unavailable — showing local data only\n")
+                sb.append("⏱ Last refreshed: $timestamp | ${bills.size} record(s)\n\n")
+                if (bills.isEmpty()) {
+                    sb.append("No local data either.")
+                } else {
+                    bills.forEach { b ->
+                        val rainTag = when (b.isRainy) {
+                            true  -> "🌧️"
+                            false -> "☀️"
+                            null  -> "☁️"
+                        }
+                        sb.append("ID:${b.id} $rainTag | PL:${b.platform} | CT:${b.city ?: "N/A"} | " +
+                                  "SUB:₹${b.itemSubtotal} | PF:₹${b.platformFee} | DF:₹${b.deliveryFee} | " +
+                                  "PK:₹${b.packagingFee} | GST:₹${b.gst} | S:₹${b.surgeAmount} | " +
+                                  "SC:₹${b.smallCartFee} | TOT:₹${b.totalFees}\n\n")
+                    }
                 }
             }
+
             tv.text = sb.toString()
             if (showToast) {
-                Toast.makeText(this@MainActivity, "✅ Refreshed! ${bills.size} records found.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "✅ Refreshed!", Toast.LENGTH_SHORT).show()
             }
         }
     }
