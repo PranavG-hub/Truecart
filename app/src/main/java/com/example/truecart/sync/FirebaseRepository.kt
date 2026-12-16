@@ -22,7 +22,7 @@ class FirebaseRepository {
     companion object {
         private const val TAG = "TrueCart"
         const val COLLECTION = "observed_bills"
-        const val PARSE_VERSION = 1          // bump when parser logic changes
+        const val PARSE_VERSION = 2          // bump when parser logic changes
         const val UPLOAD_RATE_LIMIT = 50     // max uploads per user per day (mirrors security rule)
     }
 

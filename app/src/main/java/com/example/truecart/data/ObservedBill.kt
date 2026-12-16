@@ -30,7 +30,7 @@ data class ObservedBill(
     /** True if it was raining when captured; null = weather unavailable */
     val isRainy: Boolean? = null,
     val appVersion: Int = 2,
-    val parseVersion: Int = 1,
+    val parseVersion: Int = 2,
     /** False until this bill has been successfully uploaded to Firestore */
     val synced: Boolean = false
 )

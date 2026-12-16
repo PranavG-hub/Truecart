@@ -43,7 +43,18 @@ data class CategoryEstimate(
     val p75: Double
 )
 
-class FeeEstimator(private val dao: ObservedBillDao) {
+fun normalizeCity(city: String?): String? {
+    val trimmed = city?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+    return when (trimmed) {
+        "bangalore", "bengaluru", "blr" -> "bengaluru"
+        else -> trimmed
+    }
+}
+
+class FeeEstimator(
+    private val dao: ObservedBillDao,
+    private val nowProvider: () -> Long = { System.currentTimeMillis() }
+) {
 
     suspend fun estimate(
         platform: String,
@@ -53,10 +64,12 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         hourOfDay: Int,
         dayOfWeek: Int
     ): FeeEstimateResult {
-        val thirtyDaysAgo = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
-        
+        val thirtyDaysAgo = nowProvider() - (30L * 24 * 60 * 60 * 1000L)
+        val normalizedCity = normalizeCity(city)
+
         val allRecent = dao.getRecentByPlatform(platform, thirtyDaysAgo)
-        
+            .filter { it.totalFees > 0 }
+
         if (allRecent.isEmpty()) {
             return FeeEstimateResult(
                 lowEstimate = null,
@@ -73,24 +86,24 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         val hourBucket = hourOfDay / 3
         val subtotalBucket = getSubtotalBucket(itemSubtotal)
 
-        Log.d("TrueCartDebug", "Estimating for $platform in $city at hour $hourOfDay (Bucket: $hourBucket), Subtotal: ₹$itemSubtotal (Bucket: $subtotalBucket)")
+        Log.d("TrueCartDebug", "Estimating for $platform in $normalizedCity at hour $hourOfDay (Bucket: $hourBucket), Subtotal: ₹$itemSubtotal (Bucket: $subtotalBucket)")
 
         // Stage 1: Platform + City + Hour + Subtotal Range (Strict)
-        var filtered = filterBills(allRecent, city, hourBucket, isWeekend, subtotalBucket)
+        var filtered = filterBills(allRecent, normalizedCity, hourBucket, isWeekend, subtotalBucket)
         var confidence = "High"
 
         // Stage 2: Drop Hour bucket
         if (filtered.size < 10) {
-            filtered = filterBills(allRecent, city, null, isWeekend, subtotalBucket)
+            filtered = filterBills(allRecent, normalizedCity, null, isWeekend, subtotalBucket)
             confidence = "Medium"
         }
-        
+
         // Stage 3: Drop City filter
         if (filtered.size < 10) {
             filtered = filterBills(allRecent, null, null, isWeekend, subtotalBucket)
             confidence = "Low"
         }
-        
+
         // Stage 4: Drop Subtotal bucket (Final fallback to platform-wide)
         if (filtered.size < 5) {
             filtered = allRecent
@@ -116,33 +129,26 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         platform: String,
         city: String?,
         itemSubtotal: Double,
-        currentTimeMillis: Long
+        currentTimeMillis: Long = nowProvider()
     ): TimeComparisonResult? {
-        val thirtyDaysAgo = currentTimeMillis - (30L * 24 * 60 * 60 * 1000)
-        // Exclude bills whose totalFees is ≤ 0 — these are artefacts of parsing failures
-        // (e.g. grandTotal < subtotal because a coupon was mistakenly counted).
+        val thirtyDaysAgo = currentTimeMillis - (30L * 24 * 60 * 60 * 1000L)
+        val normalizedCity = normalizeCity(city)
         val recentBills = dao.getRecentByPlatform(platform, thirtyDaysAgo)
             .filter { it.totalFees > 0 }
 
-        if (recentBills.isEmpty()) return null
-        // Need at least 5 clean bills to produce a meaningful time-based comparison.
-        // With fewer bills there is too little data per 30-minute bucket to be reliable.
-        if (recentBills.size < 5) {
-            Log.d("TrueCartDebug", "TimeComparison skipped: only ${recentBills.size} valid bills (need ≥ 5)")
-            return null
-        }
+        if (recentBills.size < 3) return null
 
-        // Try with subtotal bucket filter first; fall back to all bills if too few
         val subtotalBucket = getSubtotalBucket(itemSubtotal)
         var relevantBills = recentBills.filter {
-            (city == null || it.city == city) && getSubtotalBucket(it.itemSubtotal) == subtotalBucket
+            (normalizedCity == null || normalizeCity(it.city) == normalizedCity) &&
+                getSubtotalBucket(it.itemSubtotal) == subtotalBucket
         }
-        if (relevantBills.size < 5) {
-            // Drop subtotal filter but keep city
-            relevantBills = recentBills.filter { city == null || it.city == city }
+        if (relevantBills.size < 3) {
+            relevantBills = recentBills.filter {
+                normalizedCity == null || normalizeCity(it.city) == normalizedCity
+            }
         }
-        if (relevantBills.size < 5) {
-            // Drop city filter too
+        if (relevantBills.size < 3) {
             relevantBills = recentBills
         }
 
@@ -153,52 +159,44 @@ class FeeEstimator(private val dao: ObservedBillDao) {
 
         val currentHour = calendar.get(Calendar.HOUR_OF_DAY)
         val currentMinute = calendar.get(Calendar.MINUTE)
-        val currentMinuteOfDay = currentHour * 60 + currentMinute
-        // Use 30-minute buckets (48 per day) instead of 15-min buckets so we have more bills per slot
-        val bucketSizeMins = 30
-        val bucketsPerDay = 24 * 60 / bucketSizeMins // 48
-        val currentBucket = currentMinuteOfDay / bucketSizeMins
+        // 3-hour buckets (8 per day: 0=0-3, 1=3-6, ..., 7=21-24)
+        val bucketSizeMins = 180
+        val bucketsPerDay = 8
+        val currentBucket = currentHour / 3
 
         val bucketMedians = mutableMapOf<Int, Double>()
         val groupedBills = relevantBills.groupBy {
             calendar.timeInMillis = it.timestampMillis
-            val minOfDay = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
-            minOfDay / bucketSizeMins
+            calendar.get(Calendar.HOUR_OF_DAY) / 3
         }
 
         for ((bucket, billsInBucket) in groupedBills) {
-            // Only 1 bill required per bucket — use its fee directly
+            if (billsInBucket.size < 3) continue
             val sortedFees = billsInBucket.map { it.totalFees }.sorted()
             bucketMedians[bucket] = getPercentile(sortedFees, 0.50)
         }
 
-        Log.d("TrueCartDebug", "Time comparison: currentBucket=$currentBucket, buckets with data=${bucketMedians.keys}")
+        val currentMedian = bucketMedians[currentBucket] ?: return null
 
-        val currentMedian = bucketMedians[currentBucket]
-            ?: bucketMedians.entries.minByOrNull { kotlin.math.abs(it.key - currentBucket) }?.value
-            ?: return null
-
-        val formatTime = { bucket: Int ->
-            val totalMins = bucket * bucketSizeMins
-            val h = totalMins / 60
-            val m = totalMins % 60
+        val formatBucketTime = { bucket: Int ->
+            val h = bucket * 3
             val isPm = h >= 12
             val h12 = if (h % 12 == 0) 12 else h % 12
-            String.format(Locale.US, "%d:%02d %s", h12, m, if (isPm) "PM" else "AM")
+            String.format(Locale.US, "%d:00 %s", h12, if (isPm) "PM" else "AM")
         }
 
-        val currentTimeStr = String.format(Locale.US, "%d:%02d %s",
+        val currentTimeStr = String.format(
+            Locale.US, "%d:%02d %s",
             if (currentHour % 12 == 0) 12 else currentHour % 12,
             currentMinute,
             if (currentHour >= 12) "PM" else "AM"
         )
 
-        // Look up to 3 future buckets (90 mins) for a cheaper slot
         var bestFutureBucket = -1
         var bestFutureMedian = currentMedian
         var waitBuckets = 0
 
-        for (i in 1..3) {
+        for (i in 1..2) {
             val futureBucket = (currentBucket + i) % bucketsPerDay
             val futureMedian = bucketMedians[futureBucket] ?: continue
             if (futureMedian < bestFutureMedian) {
@@ -208,32 +206,33 @@ class FeeEstimator(private val dao: ObservedBillDao) {
             }
         }
 
-        val minSavingsThreshold = 5.0 // lowered from 10 to show more useful comparisons
+        val minSavingsThreshold = 5.0
 
         if (bestFutureBucket != -1 && (currentMedian - bestFutureMedian) >= minSavingsThreshold) {
+            val waitMins = waitBuckets * bucketSizeMins - (currentHour % 3) * 60 - currentMinute
             return TimeComparisonResult(
                 currentTimeStr = currentTimeStr,
                 currentFee = currentMedian,
-                futureTimeStr = formatTime(bestFutureBucket),
+                futureTimeStr = formatBucketTime(bestFutureBucket),
                 futureFee = bestFutureMedian,
                 savings = currentMedian - bestFutureMedian,
                 shouldWait = true,
-                waitMins = waitBuckets * bucketSizeMins
+                waitMins = waitMins.coerceAtLeast(1)
             )
         }
 
-        // Check if ordering NOW is better than next bucket
         val nextBucket = (currentBucket + 1) % bucketsPerDay
         val nextMedian = bucketMedians[nextBucket]
         if (nextMedian != null && nextMedian >= currentMedian + minSavingsThreshold) {
+            val waitMins = bucketSizeMins - (currentHour % 3) * 60 - currentMinute
             return TimeComparisonResult(
                 currentTimeStr = currentTimeStr,
                 currentFee = currentMedian,
-                futureTimeStr = formatTime(nextBucket),
+                futureTimeStr = formatBucketTime(nextBucket),
                 futureFee = nextMedian,
                 savings = nextMedian - currentMedian,
                 shouldWait = false,
-                waitMins = bucketSizeMins
+                waitMins = waitMins.coerceAtLeast(1)
             )
         }
 
@@ -241,51 +240,50 @@ class FeeEstimator(private val dao: ObservedBillDao) {
     }
 
     /**
-     * Looks at ALL stored bills grouped by hour-of-day.
-     * Computes minutes until the cheapest hour from now and potential savings.
-     * ALWAYS works as long as >= 1 bill is stored.
+     * Compares the current hour's median fee against the next 3 hours using a 30-day window.
+     * Requires at least 3 bills per hour and >= ₹5 savings.
      */
-    suspend fun getBestTimeInsight(platform: String, currentTimeMillis: Long): HistoricalInsight? {
-        val allBills = dao.getAllBills().filter { it.platform == platform && it.totalFees > 0 }
-        // Require at least 5 bills so that a single midnight order doesn't create phantom advice
-        if (allBills.size < 5) {
-            Log.d("TrueCartDebug", "HistoricalInsight skipped: only ${allBills.size} valid bills (need ≥ 5)")
-            return null
-        }
+    suspend fun getBestTimeInsight(
+        platform: String,
+        currentTimeMillis: Long = nowProvider()
+    ): HistoricalInsight? {
+        val thirtyDaysAgo = currentTimeMillis - (30L * 24 * 60 * 60 * 1000L)
+        val allBills = dao.getRecentByPlatform(platform, thirtyDaysAgo)
+            .filter { it.totalFees > 0 }
+        if (allBills.isEmpty()) return null
 
         val calendar = Calendar.getInstance()
-
-        // Group bills by hour of day and compute average fee per hour
         val byHour = allBills.groupBy {
             calendar.timeInMillis = it.timestampMillis
             calendar.get(Calendar.HOUR_OF_DAY)
         }
-        val hourAvgFee = byHour.mapValues { (_, bills) -> bills.map { it.totalFees }.average() }
 
-        // Need data across at least 2 different hours — otherwise cheapest == priciest
-        if (hourAvgFee.size < 2) return null
+        val hourMedianFee = byHour
+            .filterValues { it.size >= 3 }
+            .mapValues { (_, bills) -> getPercentile(bills.map { it.totalFees }.sorted(), 0.50) }
 
-        val cheapestEntry = hourAvgFee.minByOrNull { it.value } ?: return null
-        val currentEntry  = hourAvgFee.maxByOrNull { it.value } ?: return null // priciest hour
+        calendar.timeInMillis = currentTimeMillis
+        val nowHour = calendar.get(Calendar.HOUR_OF_DAY)
+        val nowMin = calendar.get(Calendar.MINUTE)
 
-        val savings = currentEntry.value - cheapestEntry.value
-        // Only worth showing if there's a meaningful savings difference
+        val currentFee = hourMedianFee[nowHour] ?: return null
+
+        var bestHour: Int? = null
+        var bestFee = currentFee
+        for (offset in 1..3) {
+            val candidateHour = (nowHour + offset) % 24
+            val candidateFee = hourMedianFee[candidateHour] ?: continue
+            if (candidateFee < bestFee) {
+                bestFee = candidateFee
+                bestHour = candidateHour
+            }
+        }
+
+        val cheapHour = bestHour ?: return null
+        val savings = currentFee - bestFee
         if (savings < 5.0) return null
 
-        // Calculate minutes from now until cheapest hour starts
-        calendar.timeInMillis = currentTimeMillis
-        val currentHour   = calendar.get(Calendar.HOUR_OF_DAY)
-        val currentMinute = calendar.get(Calendar.MINUTE)
-        val cheapestHour  = cheapestEntry.key
-
-        val minutesUntilCheapest = if (cheapestHour > currentHour) {
-            (cheapestHour - currentHour) * 60 - currentMinute
-        } else if (cheapestHour == currentHour) {
-            0
-        } else {
-            // cheapest hour is tomorrow
-            (24 - currentHour + cheapestHour) * 60 - currentMinute
-        }
+        val minutesUntilCheapest = ((cheapHour - nowHour + 24) % 24) * 60 - nowMin
 
         fun hourLabel(h: Int): String {
             val isPm = h >= 12
@@ -293,35 +291,34 @@ class FeeEstimator(private val dao: ObservedBillDao) {
             return "$h12 ${if (isPm) "PM" else "AM"}"
         }
 
-        Log.d("TrueCartDebug", "HistoricalInsight: cheapest=${hourLabel(cheapestHour)} ₹${cheapestEntry.value}, minsUntil=$minutesUntilCheapest, savings=₹$savings")
-
         return HistoricalInsight(
-            cheapestHourLabel    = hourLabel(cheapestHour),
-            cheapestAvgFee       = cheapestEntry.value,
-            priceyHourLabel      = hourLabel(currentEntry.key),
-            priceyAvgFee         = currentEntry.value,
+            cheapestHourLabel = hourLabel(cheapHour),
+            cheapestAvgFee = bestFee,
+            priceyHourLabel = hourLabel(nowHour),
+            priceyAvgFee = currentFee,
             minutesUntilCheapest = minutesUntilCheapest,
-            potentialSavings     = savings,
-            totalBills           = allBills.size
+            potentialSavings = savings,
+            totalBills = allBills.size
         )
     }
 
     private fun filterBills(
-        bills: List<ObservedBill>, 
-        city: String?, 
-        hourBucket: Int?, 
+        bills: List<ObservedBill>,
+        city: String?,
+        hourBucket: Int?,
         isWeekend: Boolean,
         subtotalBucket: String? = null
     ): List<ObservedBill> {
         val calendar = Calendar.getInstance()
+        val normalizedCity = normalizeCity(city)
         return bills.filter { bill ->
             calendar.timeInMillis = bill.timestampMillis
             val billHourBucket = calendar.get(Calendar.HOUR_OF_DAY) / 3
             val dow = calendar.get(Calendar.DAY_OF_WEEK)
             val billIsWeekend = dow == Calendar.SATURDAY || dow == Calendar.SUNDAY
             val billSubtotalBucket = getSubtotalBucket(bill.itemSubtotal)
-            
-            (city == null || bill.city == city) &&
+
+            (normalizedCity == null || normalizeCity(bill.city) == normalizedCity) &&
             (hourBucket == null || billHourBucket == hourBucket) &&
             (billIsWeekend == isWeekend) &&
             (subtotalBucket == null || billSubtotalBucket == subtotalBucket)
@@ -387,25 +384,26 @@ class FeeEstimator(private val dao: ObservedBillDao) {
         )
     }
 
-    private fun getPercentile(sortedValues: List<Double>, percentile: Double): Double {
+    fun getPercentile(sortedValues: List<Double>, percentile: Double): Double {
         if (sortedValues.isEmpty()) return 0.0
         val index = ceil(percentile * sortedValues.size).toInt() - 1
         return sortedValues[index.coerceIn(0, sortedValues.size - 1)]
     }
 
     /**
-     * Compares rainy-day bills to clear-day bills for [platform].
-     * Returns a [RainSurgeEstimate] describing how much extra users typically pay during rain,
-     * or null if there aren't enough bills to make a meaningful comparison.
+     * Compares rainy-day bills to clear-day bills for [platform] over a 60-day window.
+     * Requires at least 3 rainy and 3 clear bills.
      */
     suspend fun getRainSurgeEstimate(platform: String): RainSurgeEstimate? {
-        val rainyBills = dao.getBillsByRain(platform, rainy = true).filter { it.totalFees > 0 }
-        val clearBills = dao.getBillsByRain(platform, rainy = false).filter { it.totalFees > 0 }
+        val sixtyDaysAgo = nowProvider() - (60L * 24 * 60 * 60 * 1000L)
+        val rainyBills = dao.getBillsByRain(platform, rainy = true, sinceMillis = sixtyDaysAgo)
+            .filter { it.totalFees > 0 }
+        val clearBills = dao.getBillsByRain(platform, rainy = false, sinceMillis = sixtyDaysAgo)
+            .filter { it.totalFees > 0 }
 
         Log.d("TrueCartDebug", "RainSurge: ${rainyBills.size} rainy bills, ${clearBills.size} clear bills for $platform")
 
-        // Need at least 1 rainy bill and 1 clear bill to compare
-        if (rainyBills.isEmpty() || clearBills.isEmpty()) return null
+        if (rainyBills.size < 3 || clearBills.size < 3) return null
 
         val avgRainy = rainyBills.map { it.totalFees }.average()
         val avgClear = clearBills.map { it.totalFees }.average()

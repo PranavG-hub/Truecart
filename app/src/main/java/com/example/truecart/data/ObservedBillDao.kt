@@ -31,9 +31,9 @@ interface ObservedBillDao {
     @Query("UPDATE observed_bills SET synced = 1 WHERE id = :id")
     suspend fun markSynced(id: Long)
 
-    /** Get bills tagged as rainy/clear for rain-surge comparison */
-    @Query("SELECT * FROM observed_bills WHERE platform = :platform AND isRainy = :rainy")
-    suspend fun getBillsByRain(platform: String, rainy: Boolean): List<ObservedBill>
+    /** Get bills tagged as rainy/clear for rain-surge comparison within a date window */
+    @Query("SELECT * FROM observed_bills WHERE platform = :platform AND isRainy = :rainy AND timestampMillis >= :sinceMillis")
+    suspend fun getBillsByRain(platform: String, rainy: Boolean, sinceMillis: Long): List<ObservedBill>
 
     @Query("""
         DELETE FROM observed_bills 
