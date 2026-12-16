@@ -29,6 +29,7 @@ import com.example.truecart.logic.Geohash
 import com.example.truecart.logic.RainSurgeCategory
 import com.example.truecart.logic.WeatherData
 import com.example.truecart.logic.WeatherService
+import com.example.truecart.logic.normalizeCity
 import com.example.truecart.sync.BillUploadWorker
 import com.example.truecart.sync.FirebaseRepository
 import kotlinx.coroutines.*
@@ -89,12 +90,7 @@ class TrueCartAccessibilityService : AccessibilityService() {
             floatingView = LayoutInflater.from(this).inflate(R.layout.layout_floating_bubble, null)
             alertText = floatingView.findViewById(R.id.alert_text)
 
-            val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
+            val layoutFlag = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
 
             params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -667,7 +663,7 @@ class TrueCartAccessibilityService : AccessibilityService() {
                 Log.d("TrueCart", "PRE-INSERT DATA: Platform=$packageName, Subtotal=${bill.subtotal}, P=${bill.platformFee}, D=${bill.deliveryFee}, G=${bill.gst}, S=${bill.surge}, SC=${bill.smallCartFee}, OTH=${bill.otherFees}, Total=${bill.getTotalFees()}, isRainy=$isRainy, geohash=$geohash")
                 database.observedBillDao().insert(ObservedBill(
                     platform      = packageName,
-                    city          = currentWeather?.cityName,   // real city from weather API
+                    city          = normalizeCity(currentWeather?.cityName),
                     geohash       = geohash,
                     timestampMillis = System.currentTimeMillis(),
                     hourBucket    = hourBucket,

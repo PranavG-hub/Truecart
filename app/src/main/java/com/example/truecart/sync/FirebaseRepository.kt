@@ -2,11 +2,20 @@ package com.example.truecart.sync
 
 import android.util.Log
 import com.example.truecart.data.ObservedBill
-import com.google.firebase.auth.FirebaseAuth
+import com.example.truecart.logic.normalizeCity
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.ktx.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
 import kotlinx.coroutines.tasks.await
+import java.util.Date
+
+enum class UploadOutcome {
+    SUCCESS,
+    RETRYABLE_FAILURE,
+    PERMANENT_FAILURE
+}
 
 /**
  * Single source of truth for all Firestore reads and writes.
@@ -31,10 +40,6 @@ class FirebaseRepository {
 
     // ── Auth ──────────────────────────────────────────────────────────────────
 
-    /**
-     * Ensures an anonymous Firebase user exists.
-     * Called once on service start; safe to call multiple times.
-     */
     suspend fun ensureAnonymousAuth(): Boolean {
         if (auth.currentUser != null) return true
         return try {
@@ -51,32 +56,22 @@ class FirebaseRepository {
 
     // ── Upload ────────────────────────────────────────────────────────────────
 
-    /**
-     * Uploads a single [ObservedBill] to Firestore.
-     *
-     * Returns true on success, false on any error.
-     * The caller (WorkManager) handles retry logic.
-     *
-     * What is uploaded vs what stays on device:
-     *   ✅ Uploaded: geohash, platform, fees, timestamps, rain flag, app/parse version
-     *   ❌ Never uploaded: item names, restaurant names, addresses, raw screen text,
-     *                       exact GPS coordinates, phone/account numbers
-     */
-    suspend fun uploadBill(bill: ObservedBill): Boolean {
+    suspend fun uploadBill(bill: ObservedBill): UploadOutcome {
         val uid = currentUid ?: run {
             Log.w(TAG, "Upload skipped — not authenticated")
-            return false
+            return UploadOutcome.RETRYABLE_FAILURE
         }
 
+        val normalizedCity = normalizeCity(bill.city) ?: ""
         val doc = hashMapOf(
             "uid"            to uid,
             "platform"       to bill.platform,
             "geohash"        to (bill.geohash ?: ""),
-            "city"           to (bill.city ?: ""),
+            "city"           to normalizedCity,
             "hour_bucket"    to bill.hourBucket,
             "day_of_week"    to bill.dayOfWeek,
             "is_weekend"     to bill.isWeekend,
-            "is_raining"     to bill.isRainy,     // null preserved — Firestore stores null
+            "is_raining"     to bill.isRainy,
             "item_subtotal"  to bill.itemSubtotal,
             "delivery_fee"   to bill.deliveryFee,
             "platform_fee"   to bill.platformFee,
@@ -89,28 +84,30 @@ class FirebaseRepository {
             "grand_total"    to (bill.grandTotal ?: (bill.itemSubtotal + bill.totalFees)),
             "app_version"    to bill.appVersion,
             "parse_version"  to bill.parseVersion,
-            "timestamp_utc"  to com.google.firebase.Timestamp.now()
+            "timestamp_utc"  to Timestamp(Date(bill.timestampMillis))
         )
 
+        val docId = "${uid}_${bill.id}_${bill.timestampMillis}"
         return try {
-            db.collection(COLLECTION).add(doc).await()
-            Log.d(TAG, "Firestore upload OK: platform=${bill.platform} geohash=${bill.geohash} totalFees=${bill.totalFees} isRainy=${bill.isRainy}")
-            true
+            db.collection(COLLECTION).document(docId).set(doc).await()
+            Log.d(TAG, "Firestore upload OK: docId=$docId platform=${bill.platform} geohash=${bill.geohash} totalFees=${bill.totalFees}")
+            UploadOutcome.SUCCESS
+        } catch (e: FirebaseFirestoreException) {
+            Log.e(TAG, "Firestore upload failed (${e.code}) for bill id=${bill.id}", e)
+            when (e.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                FirebaseFirestoreException.Code.INVALID_ARGUMENT,
+                FirebaseFirestoreException.Code.FAILED_PRECONDITION -> UploadOutcome.PERMANENT_FAILURE
+                else -> UploadOutcome.RETRYABLE_FAILURE
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Firestore upload failed for bill id=${bill.id}", e)
-            false
+            UploadOutcome.RETRYABLE_FAILURE
         }
     }
 
     // ── Query (for CommunityFeeEstimator) ─────────────────────────────────────
 
-    /**
-     * Fetches community bills matching [platform] within [geohashes] cells.
-     * Returns raw Firestore documents as maps; CommunityFeeEstimator handles statistics.
-     *
-     * Filters applied server-side where possible (Firestore limits compound queries).
-     * Additional filters (rain, hour_bucket, weekend) are applied client-side.
-     */
     suspend fun queryBills(
         platform: String,
         geohashes: List<String>,
@@ -118,76 +115,74 @@ class FirebaseRepository {
     ): List<Map<String, Any>> {
         if (geohashes.isEmpty()) return emptyList()
 
-        val sinceTimestamp = com.google.firebase.Timestamp(sinceMillis / 1000, 0)
+        val sinceTimestamp = Timestamp(sinceMillis / 1000, 0)
         val results = mutableListOf<Map<String, Any>>()
 
-        try {
-            // Firestore `whereIn` supports up to 30 values; we have at most 9 (own + 8 neighbours)
-            val snapshot = db.collection(COLLECTION)
-                .whereEqualTo("platform", platform)
-                .whereIn("geohash", geohashes.take(30))
-                .whereGreaterThan("timestamp_utc", sinceTimestamp)
-                .get()
-                .await()
+        val snapshot = db.collection(COLLECTION)
+            .whereEqualTo("platform", platform)
+            .whereIn("geohash", geohashes.take(30))
+            .whereGreaterThan("timestamp_utc", sinceTimestamp)
+            .get()
+            .await()
 
-            for (doc in snapshot.documents) {
-                doc.data?.let { results.add(it) }
-            }
-            Log.d(TAG, "Firestore query: platform=$platform geohashes=${geohashes.size} → ${results.size} docs")
-        } catch (e: Exception) {
-            Log.e(TAG, "Firestore query failed", e)
+        for (doc in snapshot.documents) {
+            doc.data?.let { results.add(it) }
         }
+        Log.d(TAG, "Firestore query: platform=$platform geohashes=${geohashes.size} → ${results.size} docs")
         return results
     }
 
-    /**
-     * City-wide fallback query — drops geohash filter.
-     */
     suspend fun queryBillsByCity(
         platform: String,
         city: String,
         sinceMillis: Long
     ): List<Map<String, Any>> {
-        val sinceTimestamp = com.google.firebase.Timestamp(sinceMillis / 1000, 0)
+        val normalizedCity = normalizeCity(city) ?: return emptyList()
+        val sinceTimestamp = Timestamp(sinceMillis / 1000, 0)
         val results = mutableListOf<Map<String, Any>>()
-        try {
-            val snapshot = db.collection(COLLECTION)
-                .whereEqualTo("platform", platform)
-                .whereEqualTo("city", city)
-                .whereGreaterThan("timestamp_utc", sinceTimestamp)
-                .get()
-                .await()
-            for (doc in snapshot.documents) { doc.data?.let { results.add(it) } }
-            Log.d(TAG, "Firestore city query: platform=$platform city=$city → ${results.size} docs")
-        } catch (e: Exception) {
-            Log.e(TAG, "Firestore city query failed", e)
+
+        val snapshot = db.collection(COLLECTION)
+            .whereEqualTo("platform", platform)
+            .whereEqualTo("city", normalizedCity)
+            .whereGreaterThan("timestamp_utc", sinceTimestamp)
+            .get()
+            .await()
+
+        for (doc in snapshot.documents) {
+            doc.data?.let { results.add(it) }
         }
+        Log.d(TAG, "Firestore city query: platform=$platform city=$normalizedCity → ${results.size} docs")
         return results
     }
 
     // ── Delete my data ────────────────────────────────────────────────────────
 
     /**
-     * Deletes all Firestore documents uploaded by this anonymous user.
-     * Called from the Settings screen when user taps "Delete my data".
-     * Note: anonymous UID changes on reinstall — old data becomes orphaned (no UID to delete by).
+     * Deletes all Firestore documents uploaded by this anonymous user in batches of 400.
+     * Returns [Result.success] with deleted count, or [Result.failure] on error.
      */
-    suspend fun deleteMyData(): Int {
-        val uid = currentUid ?: return 0
-        var deleted = 0
-        try {
+    suspend fun deleteMyData(): Result<Int> {
+        val uid = currentUid ?: return Result.failure(IllegalStateException("Not signed in"))
+        return try {
             val snapshot = db.collection(COLLECTION)
                 .whereEqualTo("uid", uid)
                 .get()
                 .await()
-            for (doc in snapshot.documents) {
-                doc.reference.delete().await()
-                deleted++
+
+            var deleted = 0
+            for (chunk in snapshot.documents.chunked(400)) {
+                val batch = db.batch()
+                for (doc in chunk) {
+                    batch.delete(doc.reference)
+                }
+                batch.commit().await()
+                deleted += chunk.size
             }
             Log.d(TAG, "Deleted $deleted Firestore documents for uid=$uid")
+            Result.success(deleted)
         } catch (e: Exception) {
             Log.e(TAG, "deleteMyData failed", e)
+            Result.failure(e)
         }
-        return deleted
     }
 }

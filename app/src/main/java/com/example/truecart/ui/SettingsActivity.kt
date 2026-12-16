@@ -45,14 +45,22 @@ class SettingsActivity : AppCompatActivity() {
         btnDelete.setOnClickListener {
             lifecycleScope.launch {
                 btnDelete.isEnabled = false
-                val deletedCount = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     repo.deleteMyData()
                 }
-                Toast.makeText(
-                    this@SettingsActivity,
-                    "Deleted $deletedCount community bill(s) associated with your device.",
-                    Toast.LENGTH_LONG
-                ).show()
+                result.onSuccess { deletedCount ->
+                    Toast.makeText(
+                        this@SettingsActivity,
+                        "Deleted $deletedCount community bill(s) associated with your device.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        this@SettingsActivity,
+                        "Failed to delete community data: ${err.message ?: "Network error"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
                 btnDelete.isEnabled = true
             }
         }

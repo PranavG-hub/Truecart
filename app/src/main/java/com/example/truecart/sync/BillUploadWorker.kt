@@ -40,7 +40,7 @@ class BillUploadWorker(
                 .build()
 
             WorkManager.getInstance(context)
-                .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
 
             Log.d(TAG, "BillUploadWorker enqueued")
         }
@@ -71,19 +71,29 @@ class BillUploadWorker(
 
         if (unsynced.isEmpty()) return@withContext Result.success()
 
-        var anyFailed = false
+        var anyRetryableFailed = false
+        var anyPermanentFailed = false
         for (bill in unsynced) {
-            val ok = repo.uploadBill(bill)
-            if (ok) {
-                dao.markSynced(bill.id)
-                Log.d(TAG, "BillUploadWorker: bill id=${bill.id} uploaded and marked synced")
-            } else {
-                Log.w(TAG, "BillUploadWorker: bill id=${bill.id} upload failed")
-                anyFailed = true
+            when (repo.uploadBill(bill)) {
+                UploadOutcome.SUCCESS -> {
+                    dao.markSynced(bill.id)
+                    Log.d(TAG, "BillUploadWorker: bill id=${bill.id} uploaded and marked synced")
+                }
+                UploadOutcome.PERMANENT_FAILURE -> {
+                    Log.e(TAG, "BillUploadWorker: bill id=${bill.id} permanently rejected")
+                    anyPermanentFailed = true
+                }
+                UploadOutcome.RETRYABLE_FAILURE -> {
+                    Log.w(TAG, "BillUploadWorker: bill id=${bill.id} upload failed (retryable)")
+                    anyRetryableFailed = true
+                }
             }
         }
 
-        // If any upload failed, retry the whole job (idempotent — already-synced rows are skipped)
-        if (anyFailed) Result.retry() else Result.success()
+        when {
+            anyRetryableFailed -> Result.retry()
+            anyPermanentFailed -> Result.failure()
+            else -> Result.success()
+        }
     }
 }

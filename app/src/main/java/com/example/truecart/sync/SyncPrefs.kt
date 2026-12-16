@@ -15,10 +15,10 @@ class SyncPrefs(context: Context) {
 
     /**
      * Whether the user has consented to upload anonymised fee data.
-     * Default: true (opt-in by default, with consent screen shown on first launch).
+     * Default: false (explicit opt-in required via consent dialog).
      */
     var uploadEnabled: Boolean
-        get()      = prefs.getBoolean(KEY_UPLOAD_ENABLED, true)
+        get()      = prefs.getBoolean(KEY_UPLOAD_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_UPLOAD_ENABLED, value).apply()
 
     /**

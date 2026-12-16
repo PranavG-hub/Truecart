@@ -49,8 +49,8 @@ enum class RainSurgeCategory { NONE, LIGHT, MODERATE, HEAVY }
 class WeatherService {
 
     companion object {
-        // TODO: Replace with your own free OpenWeatherMap API key
-        const val API_KEY = "YOUR_OPENWEATHERMAP_API_KEY"
+        val API_KEY: String
+            get() = com.example.truecart.BuildConfig.OWM_API_KEY
 
         private const val TAG = "TrueCartWeather"
         /** Cache weather for 30 minutes to avoid hammering the API */
@@ -94,9 +94,14 @@ class WeatherService {
 
     private suspend fun fetchFromNetwork(lat: Double, lon: Double): WeatherData? =
         withContext(Dispatchers.IO) {
+            val key = API_KEY
+            if (key.isBlank()) {
+                Log.w(TAG, "OWM_API_KEY is blank — skipping weather fetch")
+                return@withContext null
+            }
             try {
                 val urlStr = "https://api.openweathermap.org/data/2.5/weather" +
-                        "?lat=$lat&lon=$lon&appid=$API_KEY&units=metric"
+                        "?lat=$lat&lon=$lon&appid=$key&units=metric"
                 parseResponse(fetch(urlStr))
             } catch (e: Exception) {
                 Log.e(TAG, "Weather fetch failed (lat/lon)", e)
@@ -106,10 +111,15 @@ class WeatherService {
 
     private suspend fun fetchFromNetworkByCity(city: String): WeatherData? =
         withContext(Dispatchers.IO) {
+            val key = API_KEY
+            if (key.isBlank()) {
+                Log.w(TAG, "OWM_API_KEY is blank — skipping weather fetch")
+                return@withContext null
+            }
             try {
                 val encoded = java.net.URLEncoder.encode(city, "UTF-8")
                 val urlStr = "https://api.openweathermap.org/data/2.5/weather" +
-                        "?q=$encoded&appid=$API_KEY&units=metric"
+                        "?q=$encoded&appid=$key&units=metric"
                 parseResponse(fetch(urlStr))
             } catch (e: Exception) {
                 Log.e(TAG, "Weather fetch failed (city)", e)

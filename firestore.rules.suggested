@@ -1,0 +1,35 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /observed_bills/{docId} {
+      // Signed-in users (including anonymous auth) may read community aggregates
+      allow read: if request.auth != null;
+
+      // Signed-in users may create bills only for their own UID and with valid fee ranges
+      allow create: if request.auth != null
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.platform in [
+          "com.zomato.android",
+          "in.swiggy.android",
+          "com.zepto.app",
+          "com.grofers.customerapp",
+          "in.bms.app"
+        ]
+        && request.resource.data.item_subtotal is number
+        && request.resource.data.item_subtotal > 0
+        && request.resource.data.total_fees is number
+        && request.resource.data.total_fees >= 0
+        && request.resource.data.delivery_fee >= 0
+        && request.resource.data.platform_fee >= 0
+        && request.resource.data.packaging_fee >= 0
+        && request.resource.data.gst >= 0
+        && request.resource.data.surge_fee >= 0
+        && request.resource.data.small_cart_fee >= 0
+        && request.resource.data.other_fees >= 0;
+
+      // Only the document owner may update or delete their own bills
+      allow update, delete: if request.auth != null
+        && resource.data.uid == request.auth.uid;
+    }
+  }
+}

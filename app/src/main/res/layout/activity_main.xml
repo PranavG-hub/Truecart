@@ -8,25 +8,40 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="TrueCart Debug Settings"
-        android:textSize="20sp"
+        android:text="TrueCart"
+        android:textSize="22sp"
         android:textStyle="bold"
-        android:layout_marginBottom="16dp"/>
+        android:layout_marginBottom="8dp" />
+
+    <TextView
+        android:id="@+id/tv_accessibility_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Accessibility Service: Checking..."
+        android:textSize="14sp"
+        android:layout_marginBottom="6dp" />
+
+    <Button
+        android:id="@+id/btn_enable_accessibility"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Open Accessibility Settings" />
 
     <Button
         android:id="@+id/btn_refresh_data"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Refresh Raw Data Dump" />
+        android:layout_marginTop="8dp"
+        android:text="Refresh Bill History" />
 
     <Button
         android:id="@+id/btn_clear_data"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Wipe All History (Contamination Fix)"
+        android:text="Clear Local History"
         android:backgroundTint="#D32F2F"
         android:textColor="#FFFFFF"
-        android:layout_marginTop="8dp"/>
+        android:layout_marginTop="8dp" />
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -65,7 +80,7 @@
             android:padding="8dp"
             android:fontFamily="monospace"
             android:textSize="12sp"
-            android:text="Raw data will appear here..."/>
+            android:text="Bill history will appear here..." />
 
     </ScrollView>
 

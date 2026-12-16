@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled|typeViewClicked"
+    android:accessibilityEventTypes="typeViewClicked|typeWindowContentChanged|typeWindowStateChanged|typeViewScrolled"
+    android:packageNames="com.application.zomato,in.swiggy.android,com.zeptoconsumerapp,com.grofers.customerapp,com.bt.bms"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:canRetrieveWindowContent="true"
     android:notificationTimeout="100"
-    android:description="@string/app_name"
-    android:packageNames="com.application.zomato,com.zomato.android,com.zepto.app,in.bms.app,com.grofers.customerapp,in.swiggy.android"
-    android:settingsActivity="com.example.truecart.MainActivity" />
+    android:canRetrieveWindowContent="true"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:description="@string/accessibility_description" />

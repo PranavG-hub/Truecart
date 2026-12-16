@@ -1,0 +1,23 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "observed_bills",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "platform", "order": "ASCENDING" },
+        { "fieldPath": "geohash", "order": "ASCENDING" },
+        { "fieldPath": "timestamp_utc", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "observed_bills",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "platform", "order": "ASCENDING" },
+        { "fieldPath": "city", "order": "ASCENDING" },
+        { "fieldPath": "timestamp_utc", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

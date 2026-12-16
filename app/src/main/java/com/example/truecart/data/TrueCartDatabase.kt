@@ -15,15 +15,14 @@ abstract class TrueCartDatabase : RoomDatabase() {
 
         fun getDatabase(context: Context): TrueCartDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
+                INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     TrueCartDatabase::class.java,
                     "truecart_database"
                 )
                 .fallbackToDestructiveMigration(true)
                 .build()
-                INSTANCE = instance
-                instance
+                .also { INSTANCE = it }
             }
         }
     }

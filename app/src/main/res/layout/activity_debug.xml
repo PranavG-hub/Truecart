@@ -41,6 +41,40 @@
             android:layout_marginTop="8dp"
             android:text="Simulate Community Query (₹250)" />
 
+        <LinearLayout
+            android:id="@+id/layout_demo_seed"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone"
+            android:layout_marginTop="12dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="DEMO DATA (DEBUG ONLY — LOCAL ROOM)"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:textColor="#666666" />
+
+            <Button
+                android:id="@+id/btn_seed_demo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Seed ~60 Demo Bills (Local Only)" />
+
+            <Button
+                android:id="@+id/btn_clear_demo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Clear Local Demo Bills"
+                android:backgroundTint="#D32F2F"
+                android:textColor="#FFFFFF" />
+
+        </LinearLayout>
+
         <TextView
             android:id="@+id/tv_estimate_result"
             android:layout_width="match_parent"
